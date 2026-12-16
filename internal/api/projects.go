@@ -116,13 +116,9 @@ func (m *Module) listProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	// Usage and artifact counts for all projects in a couple of batch queries
 	// (R: no N+1 — the per-project QuotaUsage/CountArtifacts are not called in
-	// the loop).
-	usage, err := m.d.Store.UsageByProject(r.Context())
-	if err != nil {
-		m.internal(w, r, err)
-		return
-	}
-	counts, err := m.d.Store.CountArtifactsByProject(r.Context())
+	// the loop). These global maps are memoized for a few seconds and shared
+	// across concurrent loads; see projectAggCache.
+	agg, err := m.agg.get(r.Context(), m.d.Store)
 	if err != nil {
 		m.internal(w, r, err)
 		return
@@ -132,7 +128,7 @@ func (m *Module) listProjects(w http.ResponseWriter, r *http.Request) {
 		if kind != "" && proj.Kind != kind {
 			continue
 		}
-		out = append(out, m.projectViewFrom(r, proj, roles[proj.ID], usage[proj.ID], counts[proj.ID], names))
+		out = append(out, m.projectViewFrom(r, proj, roles[proj.ID], agg.usage[proj.ID], agg.counts[proj.ID], names))
 	}
 	app.WriteJSON(w, http.StatusOK, out)
 }

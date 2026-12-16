@@ -33,9 +33,14 @@ const maxBody = 1 << 20
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
 
-type Module struct{ d *app.Deps }
+type Module struct {
+	d *app.Deps
+	// agg memoizes the projects-list aggregates (per-project usage and
+	// counts) for a few seconds; see projectAggCache.
+	agg *projectAggCache
+}
 
-func New(d *app.Deps) *Module { return &Module{d: d} }
+func New(d *app.Deps) *Module { return &Module{d: d, agg: newProjectAggCache()} }
 
 func (m *Module) Register(mux *http.ServeMux) {
 	// system / me

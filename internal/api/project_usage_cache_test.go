@@ -1,0 +1,145 @@
+package api
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"anchorage/internal/store"
+	"anchorage/internal/store/storetest"
+)
+
+func seedProject(t *testing.T, s *store.Store, name string, size int64) int64 {
+	t.Helper()
+	ctx := context.Background()
+	p := &store.Project{Name: name}
+	if err := s.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if size > 0 {
+		a := &store.Artifact{ProjectID: p.ID, Format: store.FormatPyPI, Name: name + "-pkg", Version: "1.0.0", Size: size}
+		if err := s.UpsertArtifact(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return p.ID
+}
+
+// Within the TTL the aggregates are memoized: a change written to the store
+// afterwards is not reflected until the cache is refreshed. This is the whole
+// point — the projects list must not re-scan the artifacts table on every hit.
+func TestProjectAggCacheMemoizes(t *testing.T) {
+	old := projectAggTTL
+	projectAggTTL = time.Minute
+	t.Cleanup(func() { projectAggTTL = old })
+
+	st, err := storetest.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	pid := seedProject(t, st, "alpha", 1000)
+
+	c := newProjectAggCache()
+	a1, err := c.get(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a1.usage[pid] != 1000 {
+		t.Fatalf("cold usage = %d, want 1000", a1.usage[pid])
+	}
+
+	// Change the store; a fresh cache hit must still return the old numbers.
+	if err := st.UpsertArtifact(ctx, &store.Artifact{ProjectID: pid, Format: store.FormatPyPI, Name: "extra", Version: "1.0.0", Size: 500}); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := c.get(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2 != a1 {
+		t.Fatal("expected the memoized pointer within TTL")
+	}
+	if a2.usage[pid] != 1000 {
+		t.Fatalf("memoized usage = %d, want the stale 1000", a2.usage[pid])
+	}
+}
+
+// With the cache disabled (TTL 0) every call recomputes and reflects the
+// current store.
+func TestProjectAggCacheDisabled(t *testing.T) {
+	old := projectAggTTL
+	projectAggTTL = 0
+	t.Cleanup(func() { projectAggTTL = old })
+
+	st, err := storetest.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	pid := seedProject(t, st, "alpha", 1000)
+
+	c := newProjectAggCache()
+	if a, err := c.get(ctx, st); err != nil || a.usage[pid] != 1000 {
+		t.Fatalf("first get: usage=%v err=%v", a.usage[pid], err)
+	}
+	if err := st.UpsertArtifact(ctx, &store.Artifact{ProjectID: pid, Format: store.FormatPyPI, Name: "extra", Version: "1.0.0", Size: 500}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := c.get(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.usage[pid] != 1500 {
+		t.Fatalf("disabled cache usage = %d, want fresh 1500", a.usage[pid])
+	}
+}
+
+// A stale (expired) cache is served immediately and refreshed in the
+// background, so only the first load after start is slow.
+func TestProjectAggCacheStaleWhileRevalidate(t *testing.T) {
+	old := projectAggTTL
+	projectAggTTL = 20 * time.Millisecond
+	t.Cleanup(func() { projectAggTTL = old })
+
+	st, err := storetest.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ctx := context.Background()
+	pid := seedProject(t, st, "alpha", 1000)
+
+	c := newProjectAggCache()
+	a1, err := c.get(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let it go stale, then change the store.
+	time.Sleep(40 * time.Millisecond)
+	if err := st.UpsertArtifact(ctx, &store.Artifact{ProjectID: pid, Format: store.FormatPyPI, Name: "extra", Version: "1.0.0", Size: 500}); err != nil {
+		t.Fatal(err)
+	}
+	// The stale hit returns the old value immediately...
+	a2, err := c.get(ctx, st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a2 != a1 {
+		t.Fatal("stale hit should return the old cached value immediately")
+	}
+	// ...and the background refresh eventually updates the cache.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if v, _ := c.cached(); v != nil && v.usage[pid] == 1500 {
+			break
+		}
+		if time.Now().After(deadline) {
+			v, _ := c.cached()
+			t.Fatalf("background refresh did not update cache; usage=%d", v.usage[pid])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
