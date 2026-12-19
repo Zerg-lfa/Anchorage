@@ -153,6 +153,9 @@ Migrating an existing database: `anchorage migrate-db --from sqlite:/data/anchor
 (move the key from the old `secret.key` into `ANCHORAGE_SECRET_KEY`). SQLite on local-path means a single replica
 pinned to a node; PostgreSQL is recommended for Kubernetes. Details and backups —
 [docs/en/STORAGE.md](docs/en/STORAGE.md#metadata-database-sqlite-or-postgresql).
+
+Set the PostgreSQL connection limit per replica with `database.max_open_conns` or `ANCHORAGE_DB_MAX_OPEN_CONNS`. Zero or an omitted setting keeps the default of 25. Allow for all replicas and reserve capacity for background jobs and administration.
+
 The `minio/minio` image is no longer published on Docker Hub, so the local S3 in compose is SeaweedFS
 (`chrislusf/seaweedfs:4.47`); an existing MinIO can be connected via `ANCHORAGE_S3_*`.
 

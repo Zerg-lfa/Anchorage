@@ -238,6 +238,10 @@ curl -s -u alice:ПАРОЛЬ $A/api/v1/systeminfo
 `npm_proxy_allowed_hosts` — то же для `npm_proxy_url` (настройка `npm_proxy.allowed_hosts`).
 `go_proxy_allowed_hosts` — то же для `go_proxy_url` (настройка `go_proxy.allowed_hosts`).
 
+### `GET /api/v1/bootstrap`
+
+При открытии обзора пользователь получает четыре поля в одном объекте JSON. Поля `me`, `systeminfo`, `projects` и `groups` соответствуют ответам одноимённых GET-запросов без параметров в `/api/v1/`. Видимость проектов и групп определяется правами текущего пользователя. Сервер возвращает `Cache-Control: private, no-store`. Анонимный запрос получает 401, робот — 403.
+
 ### `GET /api/v1/me`
 Текущая учётная запись и её роли в проектах (`projects`, с `kind` проекта). `internal_projects` — внутренние
 проекты, доступные пользователю без членства (`read` + `pull`). Для робота — поле `robot` (права, срок действия),

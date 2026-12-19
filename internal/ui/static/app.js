@@ -323,7 +323,9 @@ function guardAction(btn, allowed) {
 
 function h(tag, props, ...children) {
   const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(props || {})) {
+  for (const k in props) {
+    if (!Object.prototype.hasOwnProperty.call(props, k)) continue;
+    const v = props[k];
     if (v === undefined || v === null || v === false) continue;
     if (k === 'class') el.className = v;
     else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
@@ -331,16 +333,21 @@ function h(tag, props, ...children) {
     else if (k === 'checked' || k === 'disabled' || k === 'selected') el[k] = !!v;
     else el.setAttribute(k, v === true ? '' : String(v));
   }
-  append(el, children);
-  return el;
+  if (children.length === 1 && typeof children[0] === 'string' && children[0]) {
+    el.textContent = children[0];
+    return el;
+  }
+  return appendChildren(el, children);
 }
-function append(el, ...children) {
-  for (const c of children.flat(Infinity)) {
+function appendChildren(el, children) {
+  for (const c of children) {
     if (c === null || c === undefined || c === false) continue;
-    el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
+    if (Array.isArray(c)) appendChildren(el, c);
+    else el.appendChild(c instanceof Node ? c : document.createTextNode(String(c)));
   }
   return el;
 }
+function append(el, ...children) { return appendChildren(el, children); }
 function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); return el; }
 function $(id) { return document.getElementById(id); }
 let uidSeq = 0;
@@ -364,10 +371,18 @@ function fmtBytes(n) {
   while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
   return (i === 0 ? n : n.toFixed(1)) + ' ' + u[i];
 }
+const dateFormatters = new Map();
 function fmtDate(s) {
   if (!s) return '—';
   const d = new Date(s);
-  return isNaN(d) ? String(s) : d.toLocaleString(uiLocale());
+  if (isNaN(d)) return String(s);
+  const locale = uiLocale();
+  if (!dateFormatters.has(locale)) {
+    dateFormatters.set(locale, new Intl.DateTimeFormat(locale, {
+      year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric',
+    }));
+  }
+  return dateFormatters.get(locale).format(d);
 }
 function fmtDay(s) {
   if (!s) return '—';
@@ -421,7 +436,7 @@ function chip(format) {
 function formatChips(p, only) {
   const c = formatCounts(p);
   if (!c) return [];
-  return Object.keys(FORMATS).filter((f) => (!only || only.includes(f)) && Number(c[f]) > 0)
+  return only.filter((f) => Number(c[f]) > 0)
     .map((f) => h('span', { class: 'chip fmt-' + f, title: FORMATS[f] + ': ' + c[f] }, FORMATS[f], h('span', { class: 'n' }, String(c[f]))));
 }
 
@@ -506,8 +521,8 @@ function cveCircles(scan, opts) {
   const dots = m.circles.map((c) => h('span', {
     class: 'cve sev-' + c.sev + (c.muted ? ' zero' : '') + ' s' + c.size, title: c.title,
   }, c.shown));  // number only; the level is in the color, the title and the C·H·M·L legend
-  if (opts.onOpen) {
-    return h('button', { type: 'button', class: 'cves', title: m.text + t(' — открыть список'), 'aria-label': m.text + t('. Открыть список уязвимостей'), onclick: opts.onOpen }, dots);
+  if (opts.onOpen || opts.action) {
+    return h('button', { type: 'button', class: 'cves', 'data-action': opts.action, title: m.text + t(' — открыть список'), 'aria-label': m.text + t('. Открыть список уязвимостей'), onclick: opts.onOpen }, dots);
   }
   if (opts.href) return h('a', { class: 'cves', href: opts.href, title: m.text + t(' — подробнее'), 'aria-label': m.text + t('. Подробнее') }, dots);
   return h('span', { class: 'cves', role: 'img', 'aria-label': m.text, title: m.text }, dots);
@@ -635,6 +650,19 @@ function errText(e) {
 }
 
 async function request(method, path, body, accept) {
+  if (typeof initialSession !== 'undefined' && initialSession &&
+      (method !== 'GET' || state.auth || performance.now() - initialSession.started > pageTTL ||
+       initialSession.epoch !== lsGet(AUTH_EPOCH_KEY, null))) clearInitialSession();
+  if (typeof initialSession !== 'undefined' && initialSession?.requests.has(path)) {
+    const session = initialSession;
+    const pending = session.requests.get(path);
+    initialSession.requests.delete(path);
+    const response = await pending;
+    if (initialSession === session && session.epoch === lsGet(AUTH_EPOCH_KEY, null)) {
+      if (!response) throw new ApiError(0, t(NET_TEXT));
+      return response;
+    }
+  }
   const headers = { 'X-Requested-With': 'XMLHttpRequest', Accept: accept || 'application/json' };
   if (state.auth) headers.Authorization = state.auth;
   // same-origin: the browser sends the HttpOnly session cookie.
@@ -652,11 +680,36 @@ async function request(method, path, body, accept) {
 
 async function apiRaw(method, path, body) {
   const generation = sessionGeneration;
+  const initial = typeof initialSession === 'undefined' ? null : initialSession;
+  if (method === 'GET' && initial?.bootstrap && !state.auth &&
+      ['/api/v1/me', '/api/v1/systeminfo', '/api/v1/projects', '/api/v1/groups'].includes(path)) {
+    const data = await initial.bootstrap;
+    if (initialSession === initial && initial.epoch === lsGet(AUTH_EPOCH_KEY, null) &&
+        performance.now() - initial.started <= pageTTL && data) {
+      if (data.status) {
+        initial.error = new ApiError(data.status, humanStatus(data.status, data.retryAfter));
+        throw initial.error;
+      }
+      if (data.has(path)) {
+        const value = data.get(path);
+        data.delete(path);
+        return value;
+      }
+    }
+  }
   const resp = await request(method, path, body);
   let text = '';
   try { text = await resp.text(); } catch (e) { throw new ApiError(0, t(NET_TEXT)); }
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+  const hidden = resp.status === 404 && path.startsWith('/api/v1/projects/');
+  if (generation === sessionGeneration && (method !== 'GET' || resp.status === 401 || resp.status === 403 || hidden)) {
+    state.pagePreview?.remove();
+    state.pages = null;
+    for (const key of inflightGets.keys()) {
+      if (key === '/api/v1/projects' || /^\/api\/v1\/projects\/[^/]+\/artifacts\?/.test(key) || key.startsWith('/api/v1/search?') || key.startsWith('/api/v1/ecosystems/')) inflightGets.delete(key);
+    }
+  }
   if (!resp.ok) {
     const detail = (data && data.error) || (data && data.errors && data.errors[0] && data.errors[0].message) || '';
     if (generation === sessionGeneration && resp.status === 401 && (state.me || state.auth) && path !== '/api/v1/me') {
@@ -683,7 +736,17 @@ function cloneData(d) {
 const inflightGets = new Map();
 let sessionGeneration = 0;
 
+function clearInitialSession() {
+  if (typeof initialSession !== 'undefined') {
+    initialSession?.discardLinks?.();
+    initialSession = null;
+  }
+}
+
 function nextSession() {
+  clearInitialSession();
+  state.pagePreview?.remove();
+  state.pages = null;
   inflightGets.clear();
   return ++sessionGeneration;
 }
@@ -709,6 +772,139 @@ async function api(method, path, body) {
   } finally {
     if (inflightGets.get(path) === pr) inflightGets.delete(path);
   }
+}
+
+const catalogPageSize = 48;
+
+function catalogPath(id, page, sort, query, vulnerable, framework) {
+  const qs = new URLSearchParams({ page: String(page), page_size: String(catalogPageSize), sort, summary: '1' });
+  if (query) qs.set('q', query);
+  if (vulnerable) qs.set('vulnerable', '1');
+  if (framework) qs.set('framework', framework);
+  return '/api/v1/ecosystems/' + encodeURIComponent(id) + '/packages?' + qs;
+}
+
+function projectPackagesPath(name) {
+  return '/api/v1/projects/' + encodeURIComponent(name) + '/artifacts?category=packages&page=1&page_size=100';
+}
+
+function opensPackages(name, tab) {
+  if (tab) return tab === 'packages';
+  const last = rememberedTab(name);
+  if (last) return last === 'packages';
+  return state.projects?.some(p => p.name === name && p.kind === 'packages');
+}
+
+const pageTTL = 5000;
+let pageExpiryTimer;
+function expirePages() {
+  pageExpiryTimer = undefined;
+  if (!state.pages?.size) return;
+  const now = performance.now();
+  let next = pageTTL;
+  for (const [path, entry] of state.pages) {
+    const remaining = entry.expires - now;
+    if (remaining <= 0) state.pages.delete(path);
+    else next = Math.min(next, remaining);
+  }
+  if (state.pages.size) pageExpiryTimer = setTimeout(expirePages, Math.ceil(next));
+}
+
+async function readPage(path, preview, reuse, early) {
+  if (!state.me || gated()) return api('GET', path);
+  const pages = state.pages ??= new Map();
+  const cached = pages.get(path);
+  const remaining = cached ? cached.expires - performance.now() : 0;
+  if (!preview && remaining > 0) return;
+  pages.delete(path);
+  const started = early && early.pages === pages && early.path === path;
+  const pending = started ? early.result : api('GET', path);
+  let rows, timer, frame;
+  function showPreview() {
+    const ttl = cached.expires - performance.now();
+    if (ttl <= 0 || state.pages !== pages) return;
+    try {
+      rows = preview(JSON.parse(cached.json));
+    } catch {
+      return;
+    }
+    if (!rows) return;
+    rows.inert = true;
+    rows.setAttribute('aria-busy', 'true');
+    state.pagePreview = rows;
+    timer = setTimeout(() => rows.replaceWith(loading(t('Загрузка…'))), ttl);
+  }
+  if (remaining > 0 && preview) {
+    if (started) frame = requestAnimationFrame(showPreview);
+    else showPreview();
+  }
+  try {
+    const data = await pending;
+    if (state.pages !== pages) throw new ApiError(0, t(NET_TEXT));
+    if (Array.isArray(path === '/api/v1/projects' ? data : data?.items) && path.length <= 2048) {
+      const json = JSON.stringify(data);
+      if (json.length <= 262144) {
+        pages.set(path, { json, expires: performance.now() + pageTTL });
+        if (pageExpiryTimer === undefined) pageExpiryTimer = setTimeout(expirePages, pageTTL);
+        if (reuse && rows?.isConnected && state.pagePreview === rows && cached.json === json) {
+          const keepInPlace = reuse(rows);
+          if (!keepInPlace) rows.remove();
+          rows.inert = false;
+          rows.removeAttribute('aria-busy');
+          state.pagePreview = null;
+        }
+        if (pages.size > 4) pages.delete(pages.keys().next().value);
+      }
+    }
+    return data;
+  } finally {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    clearTimeout(timer);
+    if (rows && state.pagePreview === rows) {
+      rows.remove();
+      state.pagePreview = null;
+    }
+  }
+}
+
+function setupPagePrefetch() {
+  let timer, busy = false, next = 0;
+  function schedule(ev) {
+    const link = ev.target.closest('a[href^="#/"]');
+    if (!link || link.contains(ev.relatedTarget) || ev.pointerType === 'touch') return;
+    clearTimeout(timer);
+    const hash = link.getAttribute('href');
+    if (busy || performance.now() < next || hash === location.hash || !state.me || gated() || navigator.connection?.saveData) return;
+    const match = /^#\/packages\/(php|go|python|node|terraform)$/.exec(hash);
+    const project = /^#\/projects\/([a-z0-9._-]+)(?:\/(packages))?$/.exec(hash);
+    let path;
+    if (match) path = catalogPath(match[1], 1, 'name');
+    else if (hash === '#/search') path = '/api/v1/search?';
+    else if (hash === '#/') path = '/api/v1/projects';
+    else if (project && opensPackages(project[1], project[2])) path = projectPackagesPath(project[1]);
+    if (!path) return;
+    const generation = sessionGeneration;
+    timer = setTimeout(async () => {
+      if (!link.isConnected || generation !== sessionGeneration || location.hash === hash || inflightGets.has(path)) return;
+      busy = true;
+      next = performance.now() + 500;
+      try {
+        await readPage(path);
+      } catch {
+        return;
+      } finally {
+        busy = false;
+      }
+    }, 75);
+  }
+  function cancel(ev) {
+    const link = ev.target.closest('a');
+    if (link && !link.contains(ev.relatedTarget)) clearTimeout(timer);
+  }
+  document.addEventListener('pointerover', schedule);
+  document.addEventListener('pointerout', cancel);
+  document.addEventListener('focusin', schedule);
+  document.addEventListener('focusout', cancel);
 }
 
 async function fetchText(path) {
@@ -886,11 +1082,12 @@ function registryHost() {
 
 // ---------- data loading ----------
 
-async function preloadNav(hash) {
+async function preloadNav(hash, background = false) {
   const { path } = parseHash(hash);
   if (!gated() && (path === '/packages' || path === '/packages/repos')) return;
   if (!gated() && (path === '/search' || /^\/projects\/[^/]+\/packages$/.test(path) || /^\/packages\/(php|go|python|node|terraform)$/.test(path))) {
-    await loadProjectNav(null, true);
+    const nav = loadProjectNav(null, true);
+    if (!background || path.startsWith('/projects/') || (state.me && state.sys?.limited)) await nav;
     return;
   }
   if (path !== '/' || gated()) await loadNav();
@@ -900,9 +1097,10 @@ async function loadNav() {
   await loadProjectNav();
 }
 
-async function loadProjectNav(ctx, deferCounts = false) {
+async function loadProjectNav(ctx, deferCounts = false, preview, reuse) {
   const generation = sessionGeneration;
-  const current = () => generation === sessionGeneration && (!ctx || ctx.alive());
+  const request = state.navRequest = {};
+  const current = () => request === state.navRequest && generation === sessionGeneration && (!ctx || ctx.alive());
   applyGate();
   if (gated()) {
     state.projects = [];
@@ -920,7 +1118,8 @@ async function loadProjectNav(ctx, deferCounts = false) {
     if (!current()) return;
     renderVersion();
   }
-  const [pr, gr, er] = await Promise.allSettled([api('GET', '/api/v1/projects'), api('GET', '/api/v1/groups'), ctx || deferCounts ? null : api('GET', '/api/v1/ecosystems')]);
+  const projects = preview ? readPage('/api/v1/projects', preview, reuse) : api('GET', '/api/v1/projects');
+  const [pr, gr, er] = await Promise.allSettled([projects, api('GET', '/api/v1/groups'), ctx || deferCounts ? null : api('GET', '/api/v1/ecosystems')]);
   if (!current()) return;
   if (!ctx && !deferCounts) state.ecosystems = er.status === 'fulfilled' && Array.isArray(er.value) ? er.value : null;
   if (pr.status === 'fulfilled') {
@@ -932,7 +1131,9 @@ async function loadProjectNav(ctx, deferCounts = false) {
   }
   state.groups = gr.status === 'fulfilled' && Array.isArray(gr.value) ? gr.value : [];
   state.groupsError = gr.status === 'fulfilled' ? null : (gr.reason || new Error('groups'));
-  renderSidebar();
+  const blocks = ctx && state.projects ? groupedProjects(serviceProjects()) : null;
+  renderSidebar(blocks);
+  return blocks;
 }
 
 async function loadDocs(force, ctx) {
@@ -960,22 +1161,24 @@ async function loadDocs(force, ctx) {
   return state.docs;
 }
 
-async function loadSession() {
+async function loadSession(scriptsReady) {
   const generation = sessionGeneration;
-  const sys = await api('GET', '/api/v1/systeminfo').catch(() => null);
+  const [sys, user] = await Promise.allSettled([
+    api('GET', '/api/v1/systeminfo'),
+    state.me ? null : api('GET', '/api/v1/me'),
+    scriptsReady,
+  ]);
   if (generation !== sessionGeneration) return;
-  state.sys = sys;
+  state.sys = sys.status === 'fulfilled' ? sys.value : null;
   renderVersion();
   // The session cookie (or a robot's Basic credentials) is sent
   // automatically; 401 means not signed in.
   if (!state.me) {
-    try {
-      const me = await api('GET', '/api/v1/me');
-      if (generation !== sessionGeneration) return;
-      state.me = me;
+    if (user.status === 'fulfilled') {
+      state.me = user.value;
       state.meUnknown = false;
-    } catch (e) {
-      if (generation !== sessionGeneration) return;
+    } else {
+      const e = user.reason;
       // Only drop saved credentials when the server actually rejected them.
       if (e.status === 401) saveAuth(null);
       state.me = null;
@@ -991,12 +1194,9 @@ async function retryAll() {
   const generation = sessionGeneration;
   await loadSession();
   if (generation !== sessionGeneration) return;
-  const overview = parseHash().path === '/';
-  if (overview) {
-    state.docs = null;
-    state.docsError = null;
-  }
-  await Promise.all([preloadNav(location.hash), overview ? null : loadDocs(true)]);
+  state.docs = null;
+  state.docsError = null;
+  await Promise.all([preloadNav(location.hash, true), parseHash().path.startsWith('/docs') ? loadDocs(true) : null]);
   if (generation === sessionGeneration) await route();
 }
 
@@ -1192,12 +1392,12 @@ function renderVersion() {
   el.classList.toggle('hidden', !v);
 }
 
-function renderSidebar() {
+function renderSidebar(projectBlocks) {
   const nav = $('sb-nav');
   if (!nav) return;
   const r = state.route;
   const path = r.path;
-  const keepScroll = nav.scrollTop;
+  const keepScroll = nav.firstChild ? nav.scrollTop : 0;
   clear(nav);
 
   nav.append(h('div', { class: 'sb-section' }, h('ul', { class: 'sb-list' },
@@ -1214,21 +1414,23 @@ function renderSidebar() {
   };
 
   // Service projects, grouped (two levels: group -> project).
+  let repoCount;
   const projList = h('ul', { class: 'sb-list' });
   if (state.projects === null) {
     projList.append(loadingRow());
   } else {
-    const blocks = groupedProjects(serviceProjects());
+    const blocks = projectBlocks || groupedProjects(serviceProjects());
+    repoCount = state.projects.length - blocks.reduce((sum, b) => sum + b.projects.length, 0);
     const hasGroups = blocks.some((b) => b.group && b.projects.length);
     let shown = 0;
     for (const b of blocks) {
       const groupMatch = f && b.group && b.group.name.toLowerCase().includes(f);
-      const items = b.projects.filter((p) => !f || groupMatch || p.name.toLowerCase().includes(f));
+      const items = !f || groupMatch ? b.projects : b.projects.filter(p => p.name.toLowerCase().includes(f));
       if (!items.length) continue;
       shown += items.length;
-      const allRows = items.map((p) => sbItem('#/projects/' + encodeURIComponent(p.name), p.name, r.projectName === p.name,
-        { nested: hasGroups, title: p.name + ' (' + t(VISIBILITY[visibilityOf(p)].label) + ')' }));
-      const rows = f ? allRows : limitRows('proj:' + b.key, allRows, items.findIndex((p) => p.name === r.projectName));
+      const projectLink = p => sbItem('#/projects/' + encodeURIComponent(p.name), p.name, r.projectName === p.name,
+        { nested: hasGroups, title: p.name + ' (' + t(VISIBILITY[visibilityOf(p)].label) + ')' });
+      const rows = f ? items.map(projectLink) : limitRows('proj:' + b.key, items, items.findIndex(p => p.name === r.projectName), projectLink);
       if (!hasGroups) { append(projList, rows); continue; }
       const containsCurrent = items.some((p) => p.name === r.projectName);
       const expanded = !!f || containsCurrent || !shell.collapsed.has(b.key);
@@ -1260,7 +1462,7 @@ function renderSidebar() {
   // Packages: the three ecosystems (canvases) with package counts, then a
   // compact sub-item for the package repositories. While the filter is
   // active, matching package repositories are listed under it.
-  const inRepos = path === '/packages/repos' || (r.projectName !== null && packageRepos().some((p) => p.name === r.projectName));
+  const inRepos = path === '/packages/repos' || (r.projectName !== null && state.projects?.some(p => p.name === r.projectName && kindOf(p) === 'packages'));
   const pkgList = h('ul', { class: 'sb-list' });
   for (const e of ecosystemList(state.ecosystems)) {
     const href = ecosystemHref(e.id);
@@ -1270,15 +1472,14 @@ function renderSidebar() {
       title: e.packages !== null ? e.title + ': ' + nPackages(e.packages) : e.title,
     }));
   }
-  const repoCount = state.projects === null ? undefined : packageRepos().length;
   pkgList.append(sbItem('#/packages/repos', t('Репозитории пакетов'), inRepos, {
     count: repoCount, sub: true, title: t('Репозитории пакетов: где хранятся пакеты и кто может их загружать'),
   }));
   if (f && state.projects !== null) {
     const repos = packageRepos().filter((p) => p.name.toLowerCase().includes(f));
-    append(pkgList, limitRows('repos:' + f, repos.map((p) => sbItem('#/projects/' + encodeURIComponent(p.name), p.name, r.projectName === p.name, {
+    append(pkgList, limitRows('repos:' + f, repos, repos.findIndex(p => p.name === r.projectName), p => sbItem('#/projects/' + encodeURIComponent(p.name), p.name, r.projectName === p.name, {
       nested: true, title: p.description || p.name, ariaExtra: t('репозиторий пакетов'),
-    })), repos.findIndex((p) => p.name === r.projectName)));
+    })));
   }
   const pkgTools = [
     h('a', { class: 'sb-link', href: '#/packages', title: t('Все пакеты: экосистемы и репозитории'), 'aria-current': path === '/packages' ? 'page' : null }, t('Все')),
@@ -1312,7 +1513,7 @@ function renderSidebar() {
   if (adminItems.length) {
     nav.append(sbDisclosure('admin', t('Администрирование'), h('ul', { class: 'sb-list' }, adminItems), path.startsWith('/admin/'), true));
   }
-  nav.scrollTop = keepScroll;
+  if (keepScroll) nav.scrollTop = keepScroll;
 }
 
 function closeUserMenu() {
@@ -1356,8 +1557,17 @@ function renderUserbox() {
     h('a', { class: 'menu-item', role: 'menuitem', href: '#/account' }, t('Мой профиль')),
     h('a', { class: 'menu-item', role: 'menuitem', href: '#/docs' }, t('Документация')),
     h('button', { type: 'button', class: 'menu-item', role: 'menuitem', onclick: () => { closeUserMenu(); showShortcuts(); } }, t('Горячие клавиши')),
-    me.kind === 'user' && typeof openCliSecret === 'function'
-      ? h('button', { type: 'button', class: 'menu-item', role: 'menuitem', onclick: () => { closeUserMenu(); openCliSecret(); } }, t('CLI-секрет')) : null,
+    me.kind === 'user'
+      ? h('button', { type: 'button', class: 'menu-item', role: 'menuitem', onclick: async () => {
+          closeUserMenu();
+          const generation = sessionGeneration;
+          try {
+            await loadAdminScript('admin-auth');
+            if (generation === sessionGeneration && state.me === me) openCliSecret();
+          } catch (e) {
+            if (generation === sessionGeneration) toast(errText(e), true);
+          }
+        } }, t('CLI-секрет')) : null,
     langMenuItems(),
     h('div', { class: 'menu-sep', role: 'separator' }),
     h('button', { type: 'button', class: 'menu-item', role: 'menuitem', onclick: () => { closeUserMenu(); logout(); } }, t('Выйти')));
@@ -1424,6 +1634,12 @@ function focusables(root) {
 }
 
 function setupShell() {
+  let auditResize;
+  window.addEventListener('resize', () => {
+    clearTimeout(auditResize);
+    auditResize = setTimeout(() => document.querySelectorAll('.audit-wrap').forEach(markClipped), 150);
+  });
+  setupPagePrefetch();
   const sh = $('shell');
   if (lsGet('anchorage.sidebar.hidden', '0') === '1') sh.classList.add('sb-hidden');
   syncToggle();
@@ -1697,10 +1913,37 @@ const HUBS = {
     ],
   },
 };
+function adminScript(path) {
+  if (path === '/admin/auth') return 'admin-auth';
+  if (/^\/admin\/(roles|user-groups|(?:users|user-groups)\/\d+)$/.test(path)) return 'admin-access';
+  if (path === '/admin/storage') return 'admin-storage';
+  if (/^\/admin\/(settings|limits|notifications|audit)$/.test(path)) return 'admin-settings';
+}
+
+const adminScripts = new Map();
+function loadAdminScript(id) {
+  if (adminScripts.has(id)) return adminScripts.get(id);
+  const pending = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = $(id).content;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      script.remove();
+      reject(new ApiError(0, t(NET_TEXT)));
+    };
+    document.head.append(script);
+  }).catch(e => {
+    adminScripts.delete(id);
+    throw e;
+  });
+  adminScripts.set(id, pending);
+  return pending;
+}
+
 function hubTabAllowed(tb) {
   if (!state.me) return false;
   if (tb.path.startsWith('/admin/') && tb.path !== '/admin/users' && tb.path !== '/admin/robots' && tb.path !== '/admin/groups'
-    && !routes.some((r) => r.re.test(tb.path))) return false; // page not registered (script missing)
+    && !adminScript(tb.path) && !routes.some((r) => r.re.test(tb.path))) return false; // page not registered (script missing)
   return tb.cap ? hasCap(tb.cap) : !!state.me.is_admin;
 }
 function hubTabs(key) { return HUBS[key].tabs.filter(hubTabAllowed); }
@@ -1738,17 +1981,18 @@ function docsTabBar(path) {
 // Long sidebar lists show at most SB_LIMIT rows; the rest behind «Ещё N».
 const SB_LIMIT = 5;
 const sbExpanded = new Set();
-function limitRows(key, rows, activeIndex) {
-  if (rows.length <= SB_LIMIT || sbExpanded.has(key)) return rows;
+function limitRows(key, rows, activeIndex, render) {
+  if (rows.length <= SB_LIMIT || sbExpanded.has(key)) return rows.map(render);
   const shown = rows.slice(0, SB_LIMIT);
   // Keep the current item visible even when it is past the limit.
   if (activeIndex >= SB_LIMIT) shown.push(rows[activeIndex]);
   const rest = rows.length - shown.length;
+  if (!rest) return shown.map(render);
   const more = h('li', {}, h('button', {
     type: 'button', class: 'sb-more', 'aria-label': t('Показать ещё {n}', { n: rest }),
     onclick: () => { sbExpanded.add(key); renderSidebar(); },
   }, t('Ещё {n}', { n: rest }) + ' ▾'));
-  return [...shown, more];
+  return [...shown.map(render), more];
 }
 
 const ADMIN_PAGES = [];
@@ -1822,6 +2066,18 @@ async function route() {
   if (hubKey || isDocTab) {
     const plain = ctx.render;
     ctx.render = (first, ...rest) => plain(first, hubKey ? hubTabBar(hubKey, path) : docsTabBar(path), ...rest);
+  }
+  const script = adminScript(path);
+  if (script && state.me) {
+    const generation = sessionGeneration;
+    if (!adminScripts.has(script)) ctx.render(loading());
+    try {
+      await Promise.all([loadAdminScript(script), path === '/admin/audit' ? loadAdminScript('upstream') : null]);
+    } catch (e) {
+      if (generation === sessionGeneration && ctx.alive()) ctx.render(errorState(e, route));
+      return;
+    }
+    if (generation !== sessionGeneration || !ctx.alive()) return;
   }
   const r = routes.find((x) => x.re.test(path));
   if (!r) { location.replace('#/'); return; }
@@ -1918,7 +2174,16 @@ function viewLogin(ctx) {
   h('div', { class: 'form-actions' }, submit, loginRequired() ? null : [h('span', { class: 'spacer' }), h('a', { class: 'btn', href: '#/' }, t('Публичные проекты'))]));
   // "Войти через Keycloak / GitLab" buttons (admin-auth.js).
   const ssoBox = h('div', { class: 'sso-box' });
-  if (typeof renderSsoButtons === 'function') renderSsoButtons(ssoBox, safeNext, state.route.query.get('sso_error'));
+  const showProviders = async () => {
+    const generation = sessionGeneration;
+    try {
+      await loadAdminScript('admin-auth');
+      if (generation === sessionGeneration && ctx.alive() && ssoBox.isConnected) await renderSsoButtons(clear(ssoBox), safeNext, state.route.query.get('sso_error'));
+    } catch (e) {
+      if (generation === sessionGeneration && ctx.alive() && ssoBox.isConnected) clear(ssoBox).append(errorState(e, showProviders));
+    }
+  };
+  showProviders();
   form.append(ssoBox);
   setTitle(t('Вход'));
   // The logo above the login window (the sidebar brand is hidden while
@@ -2022,23 +2287,43 @@ function sectionHead(title, sub, actions) {
 }
 
 function projectCard(p) {
+  const card = h('a', { class: 'card', href: '#/projects/' + encodeURIComponent(p.name) },
+    h('div', { class: 'card-title' }, h('span', { class: 'name' }, p.name)),
+    p.description ? h('p', { class: 'desc' }, p.description) : null);
+  return completeProjectCard(card, p);
+}
+
+function completeProjectCard(card, p) {
   // Service projects: images only; package repositories: package formats.
   const svc = kindOf(p) === 'service';
-  const imgs = countOf(p, 'images');
-  const pkgs = countOf(p, 'packages');
-  const total = svc ? (imgs !== null ? imgs : 0) : Number(p.artifact_count) || 0;
+  const count = countOf(p, svc ? 'images' : 'packages');
+  const total = svc ? (count ?? 0) : Number(p.artifact_count) || 0;
   const chips = formatChips(p, svc ? ['docker'] : PACKAGE_FORMATS);
-  const parts = [];
-  if (svc) parts.push(nImages(imgs !== null ? imgs : 0));
-  else parts.push(pkgs !== null ? nPackages(pkgs) : nArtifacts(total));
-  return h('a', { class: 'card', href: '#/projects/' + encodeURIComponent(p.name) },
-    h('div', { class: 'card-title' }, h('span', { class: 'name' }, p.name), visibilityBadge(p)),
-    p.description ? h('p', { class: 'desc' }, p.description) : null,
+  const label = svc ? nImages(total) : count !== null ? nPackages(count) : nArtifacts(total);
+  card.firstElementChild.append(visibilityBadge(p));
+  return append(card,
     h('div', { class: 'chips' }, chips.length ? chips : h('span', { class: 'small muted' }, total ? '' : t('Пока пусто'))),
     h('div', { class: 'stats' },
-      h('span', {}, parts.join(' · ')),
+      h('span', {}, label),
       h('span', {}, fmtBytes(p.usage_bytes) + (p.effective_quota_bytes > 0 ? t(' из ') + fmtBytes(p.effective_quota_bytes) : '')),
       p.current_user_role ? h('span', {}, t(ROLE_LABELS[p.current_user_role]) || p.current_user_role) : null));
+}
+
+function earlyServiceSection(root, blocks) {
+  if (!root.isConnected || !blocks.length) return null;
+  const section = root.lastElementChild;
+  const grids = section.querySelectorAll('.grid');
+  if (grids.length !== blocks.length) return null;
+  for (const [i, block] of blocks.entries()) {
+    const links = grids[i].children;
+    if (links.length !== block.projects.length) return null;
+    for (const [j, p] of block.projects.entries()) {
+      const link = links[j];
+      if (link.getAttribute('href') !== '#/projects/' + encodeURIComponent(p.name) ||
+          (link.querySelector('.desc')?.textContent || '') !== (p.description || '')) return null;
+    }
+  }
+  return section;
 }
 
 // ---------- overview statistics (GET /api/v1/stats/overview) ----------
@@ -2393,15 +2678,27 @@ async function loadOverviewEcosystems(ctx, panel) {
 
 async function viewOverview(ctx) {
   setTitle(t('Обзор'));
-  ctx.render(pageHead({ title: t('Обзор') }), loading());
+  const early = $('app').querySelector('.early-overview');
+  if (!early) ctx.render(pageHead({ title: t('Обзор') }), loading());
   const generation = sessionGeneration;
   state.ecosystems = null;
   const panel = h('div', {});
-  const projects = loadProjectNav(ctx);
+  let cards;
+  const cold = generation === 0 && state.projects === null;
+  const projects = loadProjectNav(ctx, false, cached => {
+    if (!ctx.alive() || !cached.length) return;
+    const grid = h('div', { class: 'grid' }, cached.filter(p => kindOf(p) === 'service').map(projectCard));
+    ctx.render(pageHead({ title: t('Обзор') }), grid);
+    return grid;
+  }, grid => {
+    cards = new Map();
+    for (const card of grid.children) cards.set(card.getAttribute('href'), card);
+  });
   if (!state.docsError) loadDocs(false, ctx);
-  loadOverviewEcosystems(ctx, panel);
-  await projects;
+  if (!cold) loadOverviewEcosystems(ctx, panel);
+  const projectBlocks = await projects;
   if (generation !== sessionGeneration || !ctx.alive()) return;
+  if (cold) loadOverviewEcosystems(ctx, panel);
   const canCreate = canCreateProjects();
   const headActions = [];
   if (!state.me) headActions.push(h('a', { class: 'btn primary', href: '#/login' }, t('Войти')));
@@ -2410,8 +2707,9 @@ async function viewOverview(ctx) {
     return;
   }
   const all = state.projects;
-  const services = serviceProjects();
-  const repos = packageRepos();
+  const blocks = (projectBlocks || groupedProjects(serviceProjects())).filter(b => b.projects.length);
+  const serviceCount = blocks.reduce((sum, b) => sum + b.projects.length, 0);
+  const repoCount = all.length - serviceCount;
   const totalArtifacts = all.reduce((s, p) => s + (Number(p.artifact_count) || 0), 0);
   const totalBytes = all.reduce((s, p) => s + (Number(p.usage_bytes) || 0), 0);
   const out = [pageHead({ title: t('Обзор'), sub: t('Образы и пакеты всех проектов, к которым у вас есть доступ.'), actions: headActions })];
@@ -2439,46 +2737,66 @@ async function viewOverview(ctx) {
     return;
   }
   out.push(h('div', { class: 'stat-row' },
-    h('div', { class: 'stat' }, h('div', { class: 'v' }, String(services.length)), h('div', { class: 'k' }, plural(services.length, 'Проект сервиса', 'Проекта сервисов', 'Проектов сервисов'))),
-    h('div', { class: 'stat' }, h('div', { class: 'v' }, String(repos.length)), h('div', { class: 'k' }, plural(repos.length, 'Репозиторий пакетов', 'Репозитория пакетов', 'Репозиториев пакетов'))),
+    h('div', { class: 'stat' }, h('div', { class: 'v' }, String(serviceCount)), h('div', { class: 'k' }, plural(serviceCount, 'Проект сервиса', 'Проекта сервисов', 'Проектов сервисов'))),
+    h('div', { class: 'stat' }, h('div', { class: 'v' }, String(repoCount)), h('div', { class: 'k' }, plural(repoCount, 'Репозиторий пакетов', 'Репозитория пакетов', 'Репозиториев пакетов'))),
     h('div', { class: 'stat' }, h('div', { class: 'v' }, String(totalArtifacts)), h('div', { class: 'k' }, plural(totalArtifacts, 'Артефакт', 'Артефакта', 'Артефактов'))),
     h('div', { class: 'stat' }, h('div', { class: 'v' }, fmtBytes(totalBytes)), h('div', { class: 'k' }, t('Занято в хранилище')))));
 
   // Service projects, by group.
-  const blocks = groupedProjects(services).filter((b) => b.projects.length);
   const hasGroups = blocks.some((b) => b.group);
-  const svcSub = services.length + ' ' + plural(services.length, 'проект', 'проекта', 'проектов') +
+  const svcSub = serviceCount + ' ' + plural(serviceCount, 'проект', 'проекта', 'проектов') +
     (hasGroups ? t(' в ') + blocks.filter((b) => b.group).length + ' ' + plural(blocks.filter((b) => b.group).length, 'группе', 'группах', 'группах') : '');
-  const svc = h('section', { class: 'ov-section', 'aria-labelledby': 'ov-svc' });
-  const svcHead = sectionHead(t('Проекты сервисов'), services.length ? svcSub : null,
+  const existing = early && earlyServiceSection(early, blocks);
+  const svc = existing || h('section', { class: 'ov-section', 'aria-labelledby': 'ov-svc' });
+  const svcHead = sectionHead(t('Проекты сервисов'), serviceCount ? svcSub : null,
     canCreate ? [h('a', { class: 'btn sm', href: '#/new-project' }, t('+ Проект сервиса'))] : null);
   svcHead.firstChild.id = 'ov-svc';
-  svc.append(svcHead);
-  if (!services.length) {
+  if (existing) {
+    svc.setAttribute('aria-labelledby', 'ov-svc');
+    svc.firstElementChild.replaceWith(svcHead);
+  } else svc.append(svcHead);
+  if (!serviceCount) {
     svc.append(stateBox({
       title: t('Проектов сервисов пока нет'),
       text: t('Проект сервиса — место для Docker-образов одного сервиса со своими участниками и роботами.'),
       actions: canCreate ? [h('a', { class: 'btn primary', href: '#/new-project' }, t('Создать проект сервиса'))] : [],
     }));
   }
-  for (const b of blocks) {
+  for (const [i, b] of blocks.entries()) {
     const title = b.group ? b.group.name : t('Без группы');
-    svc.append(h('div', { class: 'group-block', id: 'grp-' + b.key, role: 'group', 'aria-label': title },
-      hasGroups ? h('div', { class: 'group-head' }, h('h3', {}, title),
+    const groupHead = hasGroups ? h('div', { class: 'group-head' }, h('h3', {}, title),
         h('span', { class: 'muted' }, b.projects.length + ' ' + plural(b.projects.length, 'проект', 'проекта', 'проектов')),
-        b.group && b.group.description ? h('span', { class: 'muted' }, '· ' + b.group.description) : null) : null,
-      h('div', { class: 'grid' }, b.projects.map(projectCard))));
+        b.group && b.group.description ? h('span', { class: 'muted' }, '· ' + b.group.description) : null) : null;
+    if (existing) {
+      const wrap = svc.children[i + 1];
+      wrap.id = 'grp-' + b.key;
+      wrap.setAttribute('role', 'group');
+      wrap.setAttribute('aria-label', title);
+      const grid = wrap.lastElementChild;
+      if (wrap.firstElementChild !== grid) wrap.firstElementChild.remove();
+      if (groupHead) wrap.prepend(groupHead);
+      if (!early.hasAttribute('data-rendered')) b.projects.forEach((p, index) => completeProjectCard(grid.children[index], p));
+    } else {
+      svc.append(h('div', { class: 'group-block', id: 'grp-' + b.key, role: 'group', 'aria-label': title }, groupHead,
+        h('div', { class: 'grid' }, b.projects.map(p => cards?.get('#/projects/' + encodeURIComponent(p.name)) || projectCard(p)))));
+    }
   }
-  out.push(svc);
 
   // Packages by language: one tile per ecosystem, linking to its canvas.
   const pk = h('section', { class: 'ov-section', 'aria-labelledby': 'ov-pkg' });
   const pkHead = sectionHead(t('Пакеты по языкам'), null,
-    [h('a', { class: 'btn sm ghost', href: '#/packages/repos' }, t('Репозитории пакетов') + (repos.length ? ' · ' + repos.length : ''))]);
+    [h('a', { class: 'btn sm ghost', href: '#/packages/repos' }, t('Репозитории пакетов') + (repoCount ? ' · ' + repoCount : ''))]);
   pkHead.firstChild.id = 'ov-pkg';
   pk.append(pkHead, panel);
-  out.push(pk);
-  ctx.render(out);
+  if (existing) {
+    early.classList.remove('early-overview');
+    while (early.firstElementChild !== svc) early.firstElementChild.remove();
+    svc.before(...out);
+    svc.after(pk);
+  } else {
+    out.push(svc, pk);
+    ctx.render(out);
+  }
   const focusGroup = state.route.query.get('group');
   if (focusGroup) {
     const el = $('grp-' + (focusGroup === 'none' ? 'none' : 'g' + focusGroup));
@@ -2816,19 +3134,36 @@ function projectCrumbs(p, name) {
 function viewImageRepo(ctx, name, repo) { return viewProject(ctx, name, 'images', repo); }
 
 async function viewProject(ctx, name, tab, repo) {
-  ctx.render(pageHead({ title: name, crumbs: projectCrumbs(null, name) }), loading());
+  const generation = sessionGeneration;
+  const current = () => generation === sessionGeneration && ctx.alive();
+  let early, images;
+  if (state.me && opensPackages(name, tab)) {
+    const path = projectPackagesPath(name);
+    early = { path, pages: state.pages ??= new Map(), result: api('GET', path) };
+    early.result.catch(() => {});
+  } else if (state.me && !repo && !state.route.query.get('repo') &&
+      (tab || rememberedTab(name) || 'images') === 'images' &&
+      state.projects?.some(p => p.name === name && kindOf(p) === 'service')) {
+    const path = repositoriesPath(name, repoSortParam(state.route.query.get('sort')), 1, state.route.query.get('q'));
+    images = { path, result: api('GET', path) };
+    images.result.catch(() => {});
+  }
   let p;
   try {
-    p = await api('GET', '/api/v1/projects/' + encodeURIComponent(name));
+    const project = api('GET', '/api/v1/projects/' + encodeURIComponent(name));
+    ctx.render(pageHead({ title: name, crumbs: projectCrumbs(null, name) }), loading());
+    p = await project;
   } catch (e) {
+    if (!current()) return;
     ctx.render(pageHead({ title: name, crumbs: projectCrumbs(null, name) }), errorState(e));
     return;
   }
+  if (!current()) return;
   // Custom project roles: canAct needs their actions.
   if (state.me && !state.roleDefs && (state.me.projects || []).some((x) => (x.roles || [x.role]).some((r) => String(r).startsWith('custom:')))) {
     await roleDefs().catch(() => null);
   }
-  if (!ctx.alive()) return;
+  if (!current()) return;
   // allowed_actions (server): project roles (own and of groups) ∪ system
   // roles (DevOps, InfoSec…).
   const perms = projectPerms(p, state.me);
@@ -2872,13 +3207,17 @@ async function viewProject(ctx, name, tab, repo) {
     h('p', { class: 'small muted page-meta' }, meta),
     tabs, body);
   const fn = {
-    images: (pp, b) => (repo ? tabImageRepo(pp, b, repo) : tabImages(pp, b)), packages: (pp, b) => tabArtifacts(pp, b, 'packages'),
+    images: (pp, b) => (repo ? tabImageRepo(pp, b, repo) : tabImages(pp, b, images)), packages: (pp, b) => tabArtifacts(pp, b, 'packages', early),
     members: tabMembers, robots: tabRobots, settings: tabSettings, howto: tabHowto,
   }[tab];
   // Each tab gets the right it needs: members → members, robots → robots,
   // settings → settings (false: the policy form only).
   const canTab = { members: perms.members, robots: perms.robots, settings: perms.settings }[tab];
   try {
+    if (tab === 'images' && repo) {
+      await loadAdminScript('upstream');
+      if (!current()) return;
+    }
     await fn(p, body, canTab === undefined ? perms.manage : canTab);
   } catch (e) {
     append(clear(body), errorState(e, () => route()));
@@ -2916,7 +3255,7 @@ function projectRepoURL(fmt, projectName) { return externalURL() + '/repository/
 
 // tabArtifacts: the «Пакеты» tab (package versions of every format; images
 // have their own tab, tabImages).
-async function tabArtifacts(p, body, category) {
+async function tabArtifacts(p, body, category, early) {
   const q = h('input', { type: 'search', placeholder: t('Найти пакет…'), 'aria-label': t('Поиск пакета по имени') });
   const list = h('div', { 'aria-live': 'polite' });
   let fmt = '';
@@ -2948,15 +3287,30 @@ async function tabArtifacts(p, body, category) {
     const qs = new URLSearchParams({ category, page: String(page), page_size: String(pageSize) });
     if (fmt) qs.set('format', fmt);
     if (q.value.trim()) qs.set('q', q.value.trim());
-    let res;
+    const path = '/api/v1/projects/' + encodeURIComponent(p.name) + '/artifacts?' + qs;
+    const initial = early;
+    early = null;
+    const mode = view;
+    let res, confirmed;
     try {
-      res = await api('GET', '/api/v1/projects/' + encodeURIComponent(p.name) + '/artifacts?' + qs);
+      res = await readPage(path, cached => {
+        if (!body.isConnected || current !== request) return;
+        const items = cached.items.filter(a => a.format !== 'docker');
+        if (!items.length) return;
+        const rows = drawView(items);
+        clear(list).append(rows);
+        return rows;
+      }, rows => {
+        if (current !== request || mode !== view) return false;
+        confirmed = rows;
+        return true;
+      }, initial);
     } catch (e) {
       if (current === request) clear(list).append(errorState(e, load));
       return;
     }
-    if (current !== request) return;
-    clear(list);
+    if (!body.isConnected || current !== request) return;
+    if (!confirmed) clear(list);
     // Defensive: a server that ignores "category" returns every format.
     const items = (res.items || []).filter((a) => a.format !== 'docker');
     if (!items.length) {
@@ -2966,8 +3320,8 @@ async function tabArtifacts(p, body, category) {
     // A single-format list (one ecosystem's repository) needs no "Формат"
     // column: it would repeat the same chip on every row.
     shown = items;
-    viewEl = drawView(items);
-    append(list, viewEl, pager(page, Math.ceil(res.total / pageSize), res.total, (n) => { page = n; load(); }));
+    viewEl = confirmed || drawView(items);
+    append(list, confirmed ? null : viewEl, pager(page, Math.ceil(res.total / pageSize), res.total, (n) => { page = n; load(); }));
   }
   let timer;
   q.addEventListener('input', () => { request++; clearTimeout(timer); timer = setTimeout(() => { page = 1; load(); }, 300); });
@@ -3100,7 +3454,13 @@ function repoMaxScore(v) {
 }
 
 // tabImages: level 1, the repositories of a project.
-async function tabImages(p, body) {
+function repositoriesPath(name, sort, page, search) {
+  const qs = new URLSearchParams({ sort, page: String(page), per_page: String(REPO_PAGE_SIZE) });
+  if (search?.trim()) qs.set('q', search.trim());
+  return '/api/v1/projects/' + encodeURIComponent(name) + '/repositories?' + qs;
+}
+
+async function tabImages(p, body, early) {
   const query = state.route.query;
   // Old links (package canvases): ?repo=<repository>&digest=<digest>.
   if (query.get('repo')) {
@@ -3117,16 +3477,20 @@ async function tabImages(p, body) {
   let page = 1;
   const host = registryHost();
   async function load() {
+    if (generation !== sessionGeneration || !list.isConnected) return;
     clear(list).append(loading(t('Загрузка образов…')));
-    const qs = new URLSearchParams({ sort: sortSel.value, page: String(page), per_page: String(REPO_PAGE_SIZE) });
-    if (q.value.trim()) qs.set('q', q.value.trim());
+    const path = repositoriesPath(p.name, sortSel.value, page, q.value);
+    const pending = early?.path === path ? early.result : api('GET', path);
+    early = null;
     let res;
     try {
-      res = await api('GET', '/api/v1/projects/' + encodeURIComponent(p.name) + '/repositories?' + qs);
+      res = await pending;
     } catch (e) {
+      if (generation !== sessionGeneration || !list.isConnected) return;
       clear(list).append(errorState(e, load));
       return;
     }
+    if (generation !== sessionGeneration || !list.isConnected) return;
     clear(list);
     const items = Array.isArray(res.items) ? res.items : [];
     if (!items.length) {
@@ -3142,9 +3506,22 @@ async function tabImages(p, body) {
     timer = setTimeout(() => { setHashParam('q', q.value.trim()); page = 1; load(); }, 300);
   });
   sortSel.addEventListener('change', () => { setHashParam('sort', sortSel.value === 'name' ? '' : sortSel.value); page = 1; load(); });
+  const imports = state.me ? h('span', { class: 'toolbar-slot' }) : null;
   append(body, h('div', { class: 'toolbar' }, q, sortSel, h('span', { class: 'spacer' }),
-    state.me ? importImageButton(p, load) : null, state.me ? scanAllButton(p) : null), list);
-  await load();
+    imports, state.me ? scanAllButton(p) : null), list);
+  const generation = sessionGeneration;
+  const showImport = async () => {
+    if (!imports) return;
+    try {
+      await loadAdminScript('upstream');
+      if (generation === sessionGeneration && imports.isConnected) imports.replaceChildren(importImageButton(p, load));
+    } catch (e) {
+      if (generation === sessionGeneration && imports.isConnected) {
+        imports.replaceChildren(h('button', { type: 'button', class: 'sm', title: errText(e), onclick: showImport }, t('Повторить')));
+      }
+    }
+  };
+  await Promise.all([load(), showImport()]);
 }
 
 // repoTable: one row per repository (stacked rows on narrow screens).
@@ -3377,7 +3754,19 @@ function artifactTable(items, reload, opts) {
   function draw() {
     const rows = sortArtifacts(items, sort.key, sort.dir);
     const tbody = h('tbody', {});
-    for (const a of rows) tbody.append(...artifactRows(a, reload, opts, cols.length));
+    const artifacts = new WeakMap();
+    for (const a of rows) {
+      const row = artifactRow(a, opts);
+      artifacts.set(row, a);
+      tbody.append(row);
+    }
+    tbody.addEventListener('click', ev => {
+      const button = ev.target.closest('button[data-action]');
+      if (!button || button.getAttribute('aria-disabled') === 'true') return;
+      const row = button.closest('tr');
+      const artifact = artifacts.get(row);
+      if (artifact) handleArtifactAction(button.dataset.action, row, artifact, opts.project, reload);
+    });
     const head = h('tr', {}, cols.map((c) => {
       if (c.sr) return h('th', { class: 'actions' }, h('span', { class: 'sr-only' }, c.label));
       if (!c.key) return h('th', { scope: 'col' }, c.label, c.legend ? [' ', cveLegend({ hidden: true })] : null);
@@ -3393,71 +3782,87 @@ function artifactTable(items, reload, opts) {
       });
       return h('th', { scope: 'col', 'data-key': c.key, 'aria-sort': active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none' }, btn);
     }));
-    clear(wrap).append(h('table', {}, h('thead', {}, head), tbody));
+    const layout = 'artifacts' + (opts.showProject ? ' with-project' : '') + (opts.hideFormat ? '' : ' with-format');
+    clear(wrap).append(h('table', { class: layout }, h('thead', {}, head), tbody));
   }
   draw();
   return wrap;
 }
 
 let artifactRowSeq = 0;
-function artifactRows(a, reload, opts, ncols) {
-  const detail = h('tr', { class: 'detail hidden' }, h('td', { colspan: ncols, class: 'detail-cell' }));
-  const version = a.format === 'docker' ? h('span', { class: 'mono', title: a.version }, shortDigest(a.version)) : h('span', { class: 'mono' }, a.version);
+function artifactLabel(a) {
+  return a.name + (a.format === 'docker' ? '@' + shortDigest(a.version) : ' ' + a.version);
+}
+
+async function handleArtifactAction(action, row, a, project, reload) {
+  if (action === 'delete') {
+    const label = artifactLabel(a);
+    const text = [label, a.format === 'docker'
+      ? t('Манифест и теги') + (a.tags?.length ? ' (' + a.tags.join(', ') + ')' : '') + t(' будут удалены; сборки, которые скачивают этот образ, перестанут работать. Действие необратимо.')
+      : t('Файлы версии будут удалены из хранилища; установка этой версии перестанет работать. Действие необратимо.')];
+    const ok = await confirmDialog(a.format === 'docker' ? t('Удалить образ?') : t('Удалить версию пакета?'), text, t('Удалить навсегда'), true);
+    if (!ok) return;
+    const r = await attempt(() => api('DELETE', '/api/v1/artifacts/' + a.id), t('Удалено: ') + label);
+    if (r !== undefined) reload();
+    return;
+  }
+  const nameBtn = row.querySelector('.expander');
+  const currentDetail = () => row.nextElementSibling?.classList.contains('detail') ? row.nextElementSibling : null;
+  const toggle = async (refresh = false) => {
+    let detail = currentDetail();
+    if (!detail) {
+      detail = h('tr', { class: 'detail hidden', id: 'artifact-detail-' + a.id + '-' + (++artifactRowSeq) },
+        h('td', { colspan: row.cells.length, class: 'detail-cell' }));
+      row.after(detail);
+      nameBtn.setAttribute('aria-controls', detail.id);
+    }
+    const open = !refresh && !detail.classList.contains('hidden');
+    detail.classList.toggle('hidden', open);
+    nameBtn.setAttribute('aria-expanded', open ? 'false' : 'true');
+    nameBtn.firstChild.textContent = open ? '▸' : '▾';
+    if (!open) await renderArtifactDetail(a, detail.firstChild, project);
+    return detail;
+  };
+  if (action === 'toggle') return toggle();
+  if (action === 'scan') {
+    const r = await attempt(() => api('POST', '/api/v1/artifacts/' + a.id + '/scan'), t('Сканирование запущено'));
+    if (r !== undefined) setTimeout(() => { if (row.isConnected) toggle(true); }, 1500);
+  }
+  if (action === 'vulns') {
+    let detail = currentDetail();
+    if (!detail || detail.classList.contains('hidden')) detail = await toggle();
+    const hd = detail.querySelector('.vuln-h');
+    if (hd) { hd.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' }); hd.focus({ preventScroll: true }); }
+  }
+}
+
+function artifactRow(a, opts) {
+  const version = a.format === 'docker' ? shortDigest(a.version) : a.version;
   const tags = (a.tags || []).map((tg) => badge(tg, 'tag'));
   // A multi-arch image lists its platforms (from the index metadata).
   const plats = a.format === 'docker' ? imagePlatforms(a.metadata) : [];
   // The name is the disclosure control for the detail row (how to fetch,
   // files, vulnerabilities).
   const chev = h('span', { class: 'chev', 'aria-hidden': 'true' }, '▸');
-  detail.id = 'artifact-detail-' + a.id + '-' + (++artifactRowSeq);
   const nameBtn = h('button', {
-    type: 'button', class: 'link expander', 'aria-expanded': 'false', 'aria-controls': detail.id, title: t('Подробнее и как скачать'),
+    type: 'button', class: 'link expander', 'data-action': 'toggle', 'aria-expanded': 'false', title: t('Подробнее и как скачать'),
     'data-name': a.name, 'data-version': a.version,
   }, chev, a.name);
-  const toggle = async () => {
-    const open = !detail.classList.contains('hidden');
-    detail.classList.toggle('hidden', open);
-    nameBtn.setAttribute('aria-expanded', open ? 'false' : 'true');
-    chev.textContent = open ? '▸' : '▾';
-    if (!open) await renderArtifactDetail(a, detail.firstChild, opts.project);
-  };
-  // The CVE circles open the detail and bring its vulnerability list into view.
-  const openVulns = async () => {
-    if (detail.classList.contains('hidden')) await toggle();
-    const hd = detail.querySelector('.vuln-h');
-    if (hd) { hd.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' }); hd.focus({ preventScroll: true }); }
-  };
-  nameBtn.addEventListener('click', toggle);
-  const scanBtn = h('button', {
-    type: 'button', class: 'sm',
-    onclick: async () => {
-      const r = await attempt(() => api('POST', '/api/v1/artifacts/' + a.id + '/scan'), t('Сканирование запущено'));
-      if (r !== undefined) { detail.classList.add('hidden'); setTimeout(toggle, 1500); }
-    },
-  }, t('Сканировать'));
-  const label = a.name + (a.format === 'docker' ? '@' + shortDigest(a.version) : ' ' + a.version);
+  const scanBtn = h('button', { type: 'button', class: 'sm', 'data-action': 'scan' }, t('Сканировать'));
   const delBtn = h('button', {
-    type: 'button', class: 'sm danger', 'aria-label': t('Удалить {name}', { name: label }),
-    onclick: async () => {
-      const text = [label, a.format === 'docker'
-        ? t('Манифест и теги') + (tags.length ? ' (' + (a.tags || []).join(', ') + ')' : '') + t(' будут удалены; сборки, которые скачивают этот образ, перестанут работать. Действие необратимо.')
-        : t('Файлы версии будут удалены из хранилища; установка этой версии перестанет работать. Действие необратимо.')];
-      const ok = await confirmDialog(a.format === 'docker' ? t('Удалить образ?') : t('Удалить версию пакета?'), text, t('Удалить навсегда'), true);
-      if (!ok) return;
-      const r = await attempt(() => api('DELETE', '/api/v1/artifacts/' + a.id), t('Удалено: ') + label);
-      if (r !== undefined) reload();
-    },
+    type: 'button', class: 'sm danger', 'data-action': 'delete', 'aria-label': t('Удалить {name}', { name: artifactLabel(a) }),
   }, t('Удалить'));
   const role = opts.project && opts.project.name === a.project ? opts.project.current_user_role : undefined;
   // Older servers do not send "scan" in list items: show a dash, not "not scanned".
-  const cves = a.scan === undefined ? h('span', { class: 'muted' }, '—') : cveCircles(a.scan, { onOpen: openVulns });
+  const cves = a.scan === undefined ? h('span', { class: 'muted' }, '—') : cveCircles(a.scan, { action: 'vulns' });
   guardAction(scanBtn, canAct(state.me, a.project, 'scan', role));
   guardAction(delBtn, canAct(state.me, a.project, 'delete', role));
   const row = h('tr', {},
     opts.showProject ? h('td', {}, h('a', { href: '#/projects/' + encodeURIComponent(a.project) }, a.project)) : null,
     opts.hideFormat ? null : h('td', {}, chip(a.format)),
     h('td', {}, nameBtn),
-    h('td', {}, version, tags.length ? h('div', { class: 'chips tags' }, tags) : null,
+    h('td', { class: tags.length || plats.length ? null : 'mono', title: a.format === 'docker' ? a.version : null },
+      tags.length || plats.length ? h('span', { class: 'mono' }, version) : version, tags.length ? h('div', { class: 'chips tags' }, tags) : null,
       plats.length ? h('div', { class: 'chips plats', 'aria-label': t('Платформы: {list}', { list: plats.join(', ') }) },
         plats.slice(0, 4).map((x) => badge(x, 'plat')), plats.length > 4 ? badge('+' + (plats.length - 4), 'plat') : null) : null),
     h('td', { class: 'meta num', title: plats.length ? t('Сумма платформ образа') : null }, fmtBytes(imageSize(a))),
@@ -3465,7 +3870,7 @@ function artifactRows(a, reload, opts, ncols) {
     h('td', { class: 'meta' }, h('span', { class: 'clip', title: a.pushed_by || '' }, a.pushed_by || '—')),
     h('td', { class: 'meta' }, fmtDate(a.updated_at)),
     h('td', { class: 'actions' }, state.me ? scanBtn : null, state.me ? delBtn : null));
-  return [row, detail];
+  return row;
 }
 
 // installSnippets returns [{label, text}] — the command(s) to fetch exactly
@@ -4164,8 +4569,14 @@ async function viewSystemRobots(ctx) {
 // ---------- settings ----------
 
 async function tabSettings(p, body, canManage) {
-  if (canManage === false && typeof policySettings === 'function') { await policySettings(p, body); return; }
-  await loadNav();
+  const generation = sessionGeneration;
+  if (canManage === false) {
+    await loadAdminScript('admin-auth');
+    if (generation === sessionGeneration && body.isConnected) await policySettings(p, body);
+    return;
+  }
+  await Promise.all([loadNav(), loadAdminScript('admin-settings'), loadAdminScript('upstream')]);
+  if (generation !== sessionGeneration || !body.isConnected) return;
   const ids = { desc: uid('st'), group: uid('st'), sev: uid('st'), quota: uid('st'), kind: uid('st') };
   const kind = kindOf(p);
   const images = countOf(p, 'images');
@@ -4254,7 +4665,7 @@ async function tabSettings(p, body, canManage) {
   h('div', { class: 'form-actions' }, save)));
 
   // Extra settings sections (lifecycle, notifications, ...) from admin-*.js.
-  for (const sec of PROJECT_SETTINGS_SECTIONS) {
+  for (const sec of PROJECT_SETTINGS_SECTIONS.slice().sort((a, b) => Number(a.key === 'upstream') - Number(b.key === 'upstream'))) {
     try { const el = await sec.render(p, kind); if (el) append(body, el); } catch (e) { /* section failed: keep the page usable */ }
   }
 
@@ -4787,7 +5198,7 @@ async function viewEcosystem(ctx, id) {
     const cur = results.querySelector('.pkg-view');
     if (cur && shown) cur.replaceWith(drawItems());
   });
-  const pageSize = 48;
+  const pageSize = catalogPageSize;
   const stats = h('dl', { class: 'eco-stats' });
   const results = h('div', { class: 'eco-body', 'aria-live': 'polite' });
   const canvas = h('section', { class: 'eco-canvas fmt-' + known.format, 'aria-labelledby': ids.title },
@@ -4844,13 +5255,21 @@ async function viewEcosystem(ctx, id) {
     shown = null;
     clear(results).append(view === 'list' ? loading(t('Загрузка пакетов…'), 6) : h('div', { class: 'pkg-grid', role: 'status', 'aria-label': t('Загрузка пакетов…') },
       [0, 1, 2, 3, 4, 5].map(() => h('div', { class: 'pkg-card sk', 'aria-hidden': 'true' }, h('span', { class: 'sk-bar' }), h('span', { class: 'sk-bar' }), h('span', { class: 'sk-bar' })))));
-    const qs = new URLSearchParams({ page: String(page), page_size: String(pageSize), sort: sort.value, summary: '1' });
-    if (q.value.trim()) qs.set('q', q.value.trim());
-    if (onlyVuln) qs.set('vulnerable', '1');
-    if (framework) qs.set('framework', framework);
-    let res;
+    const path = catalogPath(id, page, sort.value, q.value.trim(), onlyVuln, framework);
+    const mode = view;
+    let res, confirmed = false;
     try {
-      res = await api('GET', '/api/v1/ecosystems/' + encodeURIComponent(id) + '/packages?' + qs);
+      res = await readPage(path, cached => {
+        if (!ctx.alive() || current !== request || !cached.items.length || !cached.items.every(it => it?.name)) return;
+        shown = cached.items;
+        const rows = drawItems();
+        shown = null;
+        clear(results).append(rows);
+        return rows;
+      }, () => {
+        confirmed = current === request && mode === view;
+        return confirmed;
+      });
     } catch (e) {
       if (!ctx.alive() || current !== request) return;
       drawStats(null, null);
@@ -4862,9 +5281,9 @@ async function viewEcosystem(ctx, id) {
     lastPage = { res, items };
     drawStats(res, items);
     drawFw(res);
-    clear(results);
+    if (!confirmed) clear(results);
     if (onlyVuln) {
-      results.append(h('div', { class: 'row filter-note' },
+      results.prepend(h('div', { class: 'row filter-note' },
         h('span', {}, t('Показаны только уязвимые пакеты')),
         h('button', { type: 'button', class: 'sm ghost', onclick: () => { onlyVuln = false; page = 1; load(); } }, t('Показать все'))));
     }
@@ -4888,7 +5307,7 @@ async function viewEcosystem(ctx, id) {
       return;
     }
     shown = items;
-    results.append(drawItems());
+    if (!confirmed) results.append(drawItems());
     const pages = Math.max(1, Math.ceil((Number(res.total) || 0) / pageSize));
     if (pages > 1) {
       results.append(h('div', { class: 'row pager' },
@@ -4912,18 +5331,22 @@ async function viewEcosystem(ctx, id) {
 }
 
 async function viewPackage(ctx, id, name) {
+  const generation = sessionGeneration;
   const known = ECOSYSTEMS.find((e) => e.id === id);
   const crumbs = [[t('Пакеты'), '#/packages'], [known ? known.title : id, known ? ecosystemHref(id) : null], [name]];
   if (!known) { ctx.render(pageHead({ title: name, crumbs }), errorState(new ApiError(404, humanStatus(404)))); return; }
   ctx.render(pageHead({ title: name, crumbs }), loading(t('Загрузка пакета…')));
   let item;
   try {
-    item = await api('GET', '/api/v1/ecosystems/' + encodeURIComponent(id) + '/packages/' + pkgPath(name));
+    [item] = await Promise.all([
+      api('GET', '/api/v1/ecosystems/' + encodeURIComponent(id) + '/packages/' + pkgPath(name)),
+      loadAdminScript('upstream'),
+    ]);
   } catch (e) {
-    if (ctx.alive()) ctx.render(pageHead({ title: name, crumbs }), errorState(e, () => route()));
+    if (generation === sessionGeneration && ctx.alive()) ctx.render(pageHead({ title: name, crumbs }), errorState(e, () => route()));
     return;
   }
-  if (!ctx.alive() || !item) return;
+  if (generation !== sessionGeneration || !ctx.alive() || !item) return;
   const latest = item.latest || {};
   const lv = latest.version ? String(latest.version) : '';
   const si = scanInfo(latest.scan, item.vulnerable);
@@ -5066,11 +5489,23 @@ async function viewSearch(ctx) {
     if (fmt.value) qs.set('format', fmt.value);
     clear(results).append(loading(t('Поиск…')));
     try {
-      const res = await api('GET', '/api/v1/search?' + qs);
-      if (!ctx.alive() || current !== request) return;
-      clear(results);
-      append(results, res.items.length
-        ? [h('p', { class: 'small muted' }, (res.total > res.items.length ? t('Найдено: {n} из {total}', { n: res.items.length, total: res.total }) : t('Найдено: {n}', { n: res.items.length }))), artifactTable(res.items, run, { showProject: true, sort })]
+      const matches = data => h('div', {},
+        h('p', { class: 'small muted' }, data.total > data.items.length
+          ? t('Найдено: {n} из {total}', { n: data.items.length, total: data.total })
+          : t('Найдено: {n}', { n: data.items.length })),
+        artifactTable(data.items, run, { showProject: true, sort }));
+      let confirmed = false;
+      const res = await readPage('/api/v1/search?' + qs, cached => {
+        if (!ctx.alive() || current !== request || !cached.items.length) return;
+        const preview = matches(cached);
+        clear(results).append(preview);
+        return preview;
+      }, () => {
+        confirmed = true;
+        return true;
+      });
+      if (!ctx.alive() || current !== request || confirmed) return;
+      clear(results).append(res.items.length ? matches(res)
         : stateBox({ title: t('Ничего не найдено'), text: t('Попробуйте другое имя или формат.') }));
     } catch (e) { if (ctx.alive() && current === request) clear(results).append(errorState(e, run)); }
   }
@@ -5401,15 +5836,7 @@ function auditTable(entries) {
     h('colgroup', {}, h('col', { class: 'c-time' }), h('col', { class: 'c-user' }), h('col', { class: 'c-act' }), h('col', { class: 'c-res' }), h('col', { class: 'c-det' })),
     h('thead', {}, h('tr', {}, [t('Время'), t('Пользователь'), t('Действие'), t('Ресурс'), t('Детали')].map((x) => h('th', { scope: 'col' }, x)))),
     h('tbody', {}, rows)));
-  const mark = () => { if (wrap.isConnected) markClipped(wrap); };
-  requestAnimationFrame(mark);
-  let timer;
-  const onResize = () => {
-    if (!wrap.isConnected) { window.removeEventListener('resize', onResize); return; }
-    clearTimeout(timer);
-    timer = setTimeout(mark, 150);
-  };
-  window.addEventListener('resize', onResize);
+  requestAnimationFrame(() => { if (wrap.isConnected) markClipped(wrap); });
   return wrap;
 }
 
@@ -6073,25 +6500,40 @@ function sameOriginPath(url) {
 
 // ---------- boot ----------
 
-async function boot() {
+async function boot(scriptsReady) {
+  const generation = sessionGeneration;
+  state.auth = loadAuth();
+  const session = loadSession(scriptsReady);
   setupShell();
   syncLang();
-  state.auth = loadAuth();
-  renderSidebar();
-  const generation = sessionGeneration;
+  if (typeof initialSession === 'undefined' || (!initialSession?.bootstrap && !initialSession?.requests.has('/api/v1/projects'))) renderSidebar();
   // Follow sign-ins and logouts of other tabs (see bumpAuthEpoch).
   window.addEventListener('storage', (ev) => {
     if (ev.key !== AUTH_EPOCH_KEY || ev.storageArea !== localStorage || state.auth) return;
     window.addEventListener('hashchange', route);
     return onAuthEpoch();
   });
-  await loadSession();
+  await session;
   if (generation !== sessionGeneration) return;
-  await Promise.all([preloadNav(location.hash), parseHash().path === '/' ? null : loadDocs()]);
+  if (typeof initialSession !== 'undefined' && initialSession?.error) {
+    const error = initialSession.error;
+    clearInitialSession();
+    window.addEventListener('hashchange', route);
+    clear($('app')).append(errorState(error, retryAll));
+    return;
+  }
+  const project = state.me && !state.auth && typeof initialSession !== 'undefined' && initialSession?.embedded &&
+    /^\/projects\/[^/]+(?:\/|$)/.test(parseHash().path);
+  if (!state.me || state.auth || (!project && location.hash && location.hash !== '#/')) clearInitialSession();
+  await Promise.all([project ? loadProjectNav(null, true) : preloadNav(location.hash, true), parseHash().path.startsWith('/docs') ? loadDocs() : null]);
   if (generation !== sessionGeneration) return;
   if (!location.hash) history.replaceState(null, '', '#/');
   window.addEventListener('hashchange', route);
-  await route();
+  try {
+    await route();
+  } finally {
+    clearInitialSession();
+  }
 }
 
-document.addEventListener('DOMContentLoaded', boot);
+boot(new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true })));

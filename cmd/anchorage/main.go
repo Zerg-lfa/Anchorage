@@ -60,6 +60,9 @@ func run(cfg *config.Config, log *slog.Logger) error {
 		return fmt.Errorf("database: %w", err)
 	}
 	defer st.Close()
+	if cfg.Database.Driver == config.DBPostgres && cfg.Database.MaxOpenConns > 0 {
+		st.DB.SetMaxOpenConns(cfg.Database.MaxOpenConns)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -87,7 +90,8 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	}
 	// Notification delivery, retention of old records and the scheduled
 	// image lifecycle also share the scanner's lifetime.
-	bg.Add(3)
+	bg.Add(4)
+	go func() { defer bg.Done(); srv.WarmProjectOverview(scanCtx) }()
 	go func() { defer bg.Done(); srv.Notify.Start(scanCtx) }()
 	go func() { defer bg.Done(); (&lifecycle.Workers{D: srv.Deps, Watch: srv.Watch}).Run(scanCtx) }()
 	// Image imports from upstream registries (background workers).

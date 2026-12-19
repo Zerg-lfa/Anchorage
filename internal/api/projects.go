@@ -109,28 +109,37 @@ func (m *Module) listProjects(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
-	names, err := m.groupNames(r)
+	out, err := m.projectViews(r, kind, projs, roles, nil)
 	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
+	app.WriteJSON(w, http.StatusOK, out)
+}
+
+func (m *Module) projectViews(r *http.Request, kind string, projs []*store.Project, roles map[int64]store.Role, names map[int64]string) ([]*projectView, error) {
 	// Usage and artifact counts for all projects in a couple of batch queries
 	// (R: no N+1 — the per-project QuotaUsage/CountArtifacts are not called in
 	// the loop). These global maps are memoized for a few seconds and shared
 	// across concurrent loads; see projectAggCache.
 	agg, err := m.agg.get(r.Context(), m.d.Store)
 	if err != nil {
-		m.internal(w, r, err)
-		return
+		return nil, err
 	}
-	out := []*projectView{}
+	out := make([]*projectView, 0, len(projs))
 	for _, proj := range projs {
 		if kind != "" && proj.Kind != kind {
 			continue
 		}
+		if proj.GroupID != nil && names == nil {
+			names, err = m.groupNames(r)
+			if err != nil {
+				return nil, err
+			}
+		}
 		out = append(out, m.projectViewFrom(r, proj, roles[proj.ID], agg.usage[proj.ID], agg.counts[proj.ID], names))
 	}
-	app.WriteJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 type projectBody struct {

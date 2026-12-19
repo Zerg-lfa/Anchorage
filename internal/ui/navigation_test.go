@@ -3,23 +3,23 @@ package ui
 import "testing"
 
 func TestNavigationRequests(t *testing.T) {
-	got := runNode(t, jsDecls(t, "refreshEcosystems", "resetNavigation", "nextSession", "preloadNav", "apiRaw", "api", "cloneData", "loadNav", "loadProjectNav", "loadOverviewEcosystems", "updateEcosystemCounts", "loadSession", "parseHash", "retryAll", "boot", "onAuthEpoch", "viewLogin", "viewSso", "logout", "endSession", "viewOverview")+`
+	got := runNode(t, jsDecls(t, "refreshEcosystems", "resetNavigation", "nextSession", "preloadNav", "apiRaw", "api", "cloneData", "loadNav", "const pageTTL", "expirePages", "readPage", "loadProjectNav", "loadOverviewEcosystems", "updateEcosystemCounts", "loadSession", "parseHash", "retryAll", "clearInitialSession", "boot", "onAuthEpoch", "viewLogin", "viewSso", "logout", "endSession", "viewOverview")+`
 const assert = require('node:assert/strict');
 const state = {me:null, auth:null, route:{query:new URLSearchParams()}};
 const handlers = {}, location = {hash:'', replace(hash){this.hash=hash}};
 const history = {replaceState(a,b,hash){location.hash=hash}};
 const window = {addEventListener(key,fn){handlers[key]=fn}};
 const localStorage={}, AUTH_EPOCH_KEY='epoch', inflightGets = new Map();
-const noop = ()=>{}, setupShell=noop,syncLang=noop,loadAuth=()=>null,loadDocs=noop,applyGate=noop,
+const noop = ()=>{}, loadAdminScript=async()=>{}, setupShell=noop,syncLang=noop,loadAuth=()=>null,loadDocs=noop,applyGate=noop,
   gated=()=>false,renderVersion=noop,renderUserbox=noop,forgetProjectData=noop,bumpAuthEpoch=noop,
-  setTitle=noop,pageHead=noop,loading=noop,$=noop,clear=()=>({append:noop}),uid=noop,brandMark=noop,
+  setTitle=noop,pageHead=noop,loading=noop,$=id=>id==='app'?{querySelector:()=>null}:null,clear=()=>({append:noop}),uid=noop,brandMark=noop,
   loginRequired=()=>false,robotTemplate=noop,inRobotNamespace=()=>false,saveAuth=v=>state.auth=v,
   humanStatus=noop,toast=noop,errText=String,fetch=async()=>({ok:true});
 class ApiError extends Error {constructor(status){super(); this.status=status}}
-let sessionGeneration=0, form, user='A', renderSeq=0, calls=[], sidebar=[], pending=[];
+let pageExpiryTimer, sessionGeneration=0, form, user='A', renderSeq=0, calls=[], sidebar=[], pending=[];
 function h(tag,attrs) {
   if(tag==='form') form=attrs;
-  return {append:noop,focus:noop,value:user,dataset:{},firstChild:{}};
+  return {remove:noop,setAttribute:noop,append:noop,focus:noop,value:user,dataset:{},firstChild:{}};
 }
 function renderSidebar(){sidebar.push(JSON.stringify(state.projects||[]))}
 let hold=false, failed=false, holdMe=false, deliverMe, offline=false, retry;
@@ -39,8 +39,8 @@ async function request(method,path){
   return response();
 }
 const ctx={render:noop,alive:()=>true};
-const serviceProjects=()=>state.projects,packageRepos=()=>[],canCreateProjects=()=>false,
-  statsSection=noop,integrationsSection=noop,fmtBytes=noop,groupedProjects=()=>[],
+const kindOf=()=>"service",projectCard=noop,serviceProjects=()=>state.projects,packageRepos=()=>[],canCreateProjects=()=>false,
+  statsSection=noop,integrationsSection=noop,fmtBytes=noop,groupedProjects=projects=>[{key:'none',group:null,projects}],
   sectionHead=()=>h('div'),ecosystemList=()=>[],ecoTiles=noop;
 
 async function route(){
@@ -134,7 +134,7 @@ async function main(){
   await handlers.hashchange({type:'hashchange'});
   assert.equal(typeof form.onsubmit,'function');
 }
-main().then(()=>console.log('done')).catch(e=>{console.error(e);process.exitCode=1});
+main().then(()=>console.log('done')).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(pageExpiryTimer));
 `)
 	if got != "done\n" {
 		t.Fatal("navigation test did not finish")

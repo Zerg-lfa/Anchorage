@@ -36,9 +36,10 @@ type projectAggregates struct {
 type projectAggCache struct {
 	flight singleflight.Group
 
-	mu     sync.Mutex
-	value  *projectAggregates
-	expiry time.Time
+	mu         sync.Mutex
+	value      *projectAggregates
+	expiry     time.Time
+	prefetched bool
 }
 
 func newProjectAggCache() *projectAggCache { return &projectAggCache{} }
@@ -48,31 +49,42 @@ func newProjectAggCache() *projectAggCache { return &projectAggCache{} }
 func (c *projectAggCache) cached() (v *projectAggregates, fresh bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.value, c.value != nil && time.Now().Before(c.expiry)
+	fresh = c.value != nil && time.Now().Before(c.expiry)
+	if c.prefetched {
+		if !fresh {
+			c.value = nil
+		}
+		c.prefetched = false
+	}
+	return c.value, fresh
 }
 
-func (c *projectAggCache) store(v *projectAggregates) {
+func (c *projectAggCache) store(v *projectAggregates, prefetched bool) {
 	c.mu.Lock()
 	c.value = v
+	c.prefetched = prefetched
 	c.expiry = time.Now().Add(projectAggTTL)
 	c.mu.Unlock()
 }
 
-// compute runs the two expensive scans and stores the result. Concurrent
-// calls share one in-flight computation (singleflight).
-func (c *projectAggCache) compute(ctx context.Context, s *store.Store) (*projectAggregates, error) {
+func (m *Module) WarmProjectOverview(ctx context.Context) {
+	if projectAggTTL <= 0 {
+		return
+	}
+	if _, err := m.agg.compute(ctx, m.d.Store, true); err != nil && ctx.Err() == nil && m.d.Log != nil {
+		m.d.Log.Warn("project overview warmup failed", "error", err)
+	}
+}
+
+func (c *projectAggCache) compute(ctx context.Context, s *store.Store, prefetch bool) (*projectAggregates, error) {
 	v, err, _ := c.flight.Do("projects", func() (any, error) {
-		usage, err := s.UsageByProject(ctx)
-		if err != nil {
-			return nil, err
-		}
-		counts, err := s.CountArtifactsByProject(ctx)
+		usage, counts, err := s.ProjectUsageAndCounts(ctx)
 		if err != nil {
 			return nil, err
 		}
 		agg := &projectAggregates{usage: usage, counts: counts}
 		if projectAggTTL > 0 {
-			c.store(agg)
+			c.store(agg, prefetch)
 		}
 		return agg, nil
 	})
@@ -88,7 +100,7 @@ func (c *projectAggCache) compute(ctx context.Context, s *store.Store) (*project
 // the full scan. A cold cache computes synchronously.
 func (c *projectAggCache) get(ctx context.Context, s *store.Store) (*projectAggregates, error) {
 	if projectAggTTL <= 0 {
-		return c.compute(ctx, s)
+		return c.compute(ctx, s, false)
 	}
 	v, fresh := c.cached()
 	if fresh {
@@ -97,8 +109,8 @@ func (c *projectAggCache) get(ctx context.Context, s *store.Store) (*projectAggr
 	if v != nil {
 		// Serve stale now; refresh in the background (detached from this
 		// request's lifetime). singleflight collapses parallel refreshes.
-		go c.compute(context.WithoutCancel(ctx), s)
+		go c.compute(context.WithoutCancel(ctx), s, false)
 		return v, nil
 	}
-	return c.compute(ctx, s)
+	return c.compute(ctx, s, false)
 }

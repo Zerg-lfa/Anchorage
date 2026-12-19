@@ -3,22 +3,22 @@ package ui
 import "testing"
 
 func TestOverviewLoading(t *testing.T) {
-	got := runNode(t, jsDecls(t, "loadNav", "loadProjectNav", "loadOverviewEcosystems", "updateEcosystemCounts", "loadDocs", "viewOverview", "boot", "preloadNav", "parseHash", "ecosystemList", "const ECOSYSTEMS")+`
+	got := runNode(t, jsDecls(t, "loadNav", "const pageTTL", "expirePages", "readPage", "loadProjectNav", "loadOverviewEcosystems", "updateEcosystemCounts", "loadDocs", "viewOverview", "clearInitialSession", "boot", "preloadNav", "parseHash", "ecosystemList", "const ECOSYSTEMS")+`
 const assert=require("node:assert/strict");
-let sessionGeneration=0, live=true, cards=[], body, docs, eco, attempts=0;
-const noop=()=>{}, setupShell=noop,syncLang=noop,loadAuth=noop,loadSession=noop,
+let pageExpiryTimer, sessionGeneration=0, live=true, cards=[], body, docs, eco, attempts=0;
+const kindOf=()=>"service",noop=()=>{}, setupShell=noop,syncLang=noop,loadAuth=noop,loadSession=noop,
   location={hash:'#/'}, window={addEventListener:noop},state={me:{},route:{query:new URLSearchParams()}},
   applyGate=noop,gated=()=>false,renderSidebar=noop,docsLangQuery=()=>'',setTitle=noop,
   pageHead=noop,loading=noop,canCreateProjects=()=>false,serviceProjects=()=>state.projects,
   packageRepos=()=>[],statsSection=noop,integrationsSection=noop,fmtBytes=noop,
   groupedProjects=projects=>[{projects}],sectionHead=()=>({firstChild:{}}),
   projectCard=p=>cards.push(p.name),ecoTiles=list=>list,ecosystemHref=id=>'#/packages/'+id,nPackages=String,
-  $=id=>id==='sb-nav'?nav:null;
+  $=id=>id==='sb-nav'?nav:id==='app'?{querySelector:()=>null}:null;
 let count={textContent:'42',remove(){count=null}};
 const link={setAttribute(k,v){this[k]=v},querySelector(){return count},append(el){count={textContent:el.children[0],remove(){count=null}}}};
 const nav={querySelector:q=>q.includes('/go"')?link:null};
 function h(tag,attrs,...children){
-  const node={tag,attrs,children,dataset:{},append(...a){this.children.push(...a)}};
+  const node={setAttribute:noop,remove:noop,tag,attrs,children,dataset:{},append(...a){this.children.push(...a)}};
   if(attrs?.['aria-labelledby']==='ov-pkg') body=node;
   return node;
 }
@@ -69,7 +69,7 @@ async function main(){
     assert.equal(body.children.at(-1).dataset.overviewPackages,'loading');
   }
 }
-main().then(()=>console.log('done')).catch(e=>{console.error(e);process.exitCode=1});
+main().then(()=>console.log('done')).catch(e=>{console.error(e);process.exitCode=1}).finally(()=>clearTimeout(pageExpiryTimer));
 `)
 	if got != "done\n" {
 		t.Fatal("overview test did not finish")

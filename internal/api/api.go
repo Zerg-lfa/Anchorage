@@ -19,6 +19,8 @@ import (
 	"anchorage/internal/app"
 	"anchorage/internal/auth"
 	"anchorage/internal/store"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // Version is reported by GET /api/v1/systeminfo (set via -ldflags or by main).
@@ -35,6 +37,8 @@ var nameRe = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
 
 type Module struct {
 	overview overviewCache
+	catalog  catalogReads
+	searches singleflight.Group
 	d        *app.Deps
 	// agg memoizes the projects-list aggregates (per-project usage and
 	// counts) for a few seconds; see projectAggCache.
@@ -47,6 +51,7 @@ func (m *Module) Register(mux *http.ServeMux) {
 	// system / me
 	mux.HandleFunc("GET /api/v1/systeminfo", m.systemInfo)
 	mux.HandleFunc("GET /api/v1/me", m.me)
+	mux.HandleFunc("GET /api/v1/bootstrap", m.bootstrap)
 	mux.HandleFunc("POST /api/v1/me/password", m.changeOwnPassword)
 	mux.HandleFunc("PUT /api/v1/me/language", m.setOwnLanguage)
 	mux.HandleFunc("POST /api/v1/system/gc", m.gc)
@@ -366,4 +371,23 @@ func pid(id int64) *int64 { return &id }
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func sharedRead[T any](ctx context.Context, group *singleflight.Group, key string, load func() ([]T, error)) ([]T, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := group.DoChan(key, func() (any, error) { return load() })
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-result:
+		if r.Shared && ctx.Err() == nil && (errors.Is(r.Err, context.Canceled) || errors.Is(r.Err, context.DeadlineExceeded)) {
+			return load()
+		}
+		if r.Err != nil {
+			return nil, r.Err
+		}
+		return r.Val.([]T), nil
+	}
 }

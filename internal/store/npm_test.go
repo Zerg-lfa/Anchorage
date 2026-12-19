@@ -96,8 +96,12 @@ func TestNpmState(t *testing.T) {
 	if err != nil || len(fw) != 1 || len(fw[a.ID]) != 1 {
 		t.Fatalf("frameworks: %v %v", fw, err)
 	}
+	revision := s.PackageRevision()
 	if err := s.SetArtifactMetadata(ctx, a.ID, json.RawMessage(`{"deprecated":"x"}`)); err != nil {
 		t.Fatal(err)
+	}
+	if s.PackageRevision() == revision {
+		t.Fatal("metadata update did not invalidate package summaries")
 	}
 	if b, _ := s.GetArtifact(ctx, a.ID); string(b.Metadata) != `{"deprecated":"x"}` {
 		t.Fatalf("metadata: %s", b.Metadata)

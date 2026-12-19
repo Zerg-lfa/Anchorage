@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,4 +184,178 @@ func TestOverviewCacheLiveFindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(0)
+}
+
+func TestOverviewFirstSuccessfulScan(t *testing.T) {
+	e, arts := ecoFixture(t)
+	ctx := t.Context()
+	s := e.d.Store
+	if _, err := s.DB.ExecContext(ctx, "DELETE FROM scan_reports"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(who cred, packages, versions, vulnerable int64) {
+		t.Helper()
+		var list []ecosystemView
+		if code := e.do(who, "GET", "/api/v1/ecosystems", nil, &list); code != 200 {
+			t.Fatalf("status %d", code)
+		}
+		for _, v := range list {
+			if v.Format == store.FormatComposer {
+				if v.Packages != packages || v.Versions != versions || v.Vulnerable != vulnerable {
+					t.Fatalf("unexpected counts %+v", v)
+				}
+				return
+			}
+		}
+		t.Fatal("composer missing")
+	}
+	check(alice, 2, 5, 0)
+	check(bob, 1, 3, 0)
+	check(anon, 0, 0, 0)
+	rep := &store.ScanReport{ArtifactID: arts["shared:acme/log@1.10.0"].ID, Scanner: "osv", Status: store.ScanSuccess, Summary: map[string]int{"HIGH": 1}}
+	if err := s.CreateScanReport(ctx, rep); err != nil {
+		t.Fatal(err)
+	}
+	check(bob, 1, 3, 1)
+	check(alice, 2, 5, 0)
+	for range 9 {
+		if _, err := s.DB.ExecContext(ctx, `INSERT INTO scan_reports(artifact_id,scanner,status,created_at,summary)
+			SELECT artifact_id,scanner,status,created_at,summary FROM scan_reports`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(bob, 1, 3, 1)
+	check(alice, 2, 5, 0)
+}
+
+func TestOverviewCountsAcrossProjectBatches(t *testing.T) {
+	e, arts := ecoFixture(t)
+	ctx := t.Context()
+	if _, err := e.d.Store.DB.ExecContext(ctx, "DELETE FROM scan_reports"); err != nil {
+		t.Fatal(err)
+	}
+	first := arts["shared:acme/log@1.10.0"].ProjectID
+	last := arts["privpkg:acme/log@9.0.0"].ProjectID
+	if first > last {
+		t.Fatal("unexpected project order")
+	}
+	ids := make([]int64, 500)
+	for i := range ids {
+		ids[i] = int64(i - 500)
+	}
+	ids[499] = first
+	m := &Module{d: e.d}
+	for _, tc := range []struct {
+		ids                []int64
+		versions, packages int64
+	}{
+		{nil, 0, 0},
+		{ids, 3, 1},
+		{append(ids, last), 5, 2},
+	} {
+		summaries, err := m.overviewVersions(ctx, tc.ids)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, eco := range store.Ecosystems {
+			if eco.Format == store.FormatComposer && (summaries[i].versions != tc.versions || summaries[i].packages != tc.packages) {
+				t.Fatalf("%d projects: %+v", len(tc.ids), summaries[i])
+			}
+		}
+	}
+}
+
+func TestOverviewScannedNamesAcrossLargeScope(t *testing.T) {
+	e, arts := ecoFixture(t)
+	ctx := t.Context()
+	s := e.d.Store
+	m := &Module{d: e.d}
+	shared := arts["shared:acme/log@1.10.0"].ProjectID
+	private := arts["privpkg:acme/log@9.0.0"].ProjectID
+	for range 10 {
+		if _, err := s.DB.ExecContext(ctx, `INSERT INTO scan_reports(artifact_id,scanner,status,created_at,summary)
+			SELECT artifact_id,scanner,status,created_at,summary FROM scan_reports`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := make([]int64, 501)
+	for i := range ids {
+		ids[i] = int64(i - 501)
+	}
+	ids[0], ids[500] = shared, private
+	check := func(scope []int64, versions, packages int64, want ...int64) {
+		t.Helper()
+		got, err := m.overviewVersions(ctx, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, eco := range store.Ecosystems {
+			if eco.Format == store.FormatComposer {
+				v := got[i]
+				v.latest = slices.Sorted(slices.Values(v.latest))
+				slices.Sort(want)
+				if v.versions != versions || v.packages != packages || !slices.Equal(v.latest, want) {
+					t.Fatalf("got %+v, want %d versions, %d packages and IDs %v", v, versions, packages, want)
+				}
+				return
+			}
+		}
+		t.Fatal("composer missing")
+	}
+	check(ids, 5, 2, arts["privpkg:acme/log@9.0.0"].ID)
+	check([]int64{shared}, 3, 1, arts["shared:acme/log@1.10.0"].ID)
+	check([]int64{private}, 2, 2)
+	rep := &store.ScanReport{ArtifactID: arts["privpkg:acme/secret@1.0.0"].ID, Scanner: "osv", Status: store.ScanSuccess}
+	if err := s.CreateScanReport(ctx, rep); err != nil {
+		t.Fatal(err)
+	}
+	check(ids, 5, 2, arts["privpkg:acme/log@9.0.0"].ID)
+	rep.Summary = map[string]int{"HIGH": 1}
+	if err := s.UpdateScanReport(ctx, rep); err != nil {
+		t.Fatal(err)
+	}
+	check(ids, 5, 2, arts["privpkg:acme/log@9.0.0"].ID, rep.ArtifactID)
+	if err := s.DeleteScanReport(ctx, rep.ID); err != nil {
+		t.Fatal(err)
+	}
+	check(ids, 5, 2, arts["privpkg:acme/log@9.0.0"].ID)
+}
+
+func TestOverviewManyDistinctFindings(t *testing.T) {
+	e, arts := ecoFixture(t)
+	s := e.d.Store
+	ctx := t.Context()
+	project := arts["privpkg:acme/secret@1.0.0"].ProjectID
+	_, err := s.DB.ExecContext(ctx, `WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<1100)
+		INSERT INTO artifacts(project_id,format,name,version,created_at,updated_at)
+		SELECT ?, ?, 'bulk-'||i, '1.0.0', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM seq`, project, store.FormatPyPI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.DB.ExecContext(ctx, `INSERT INTO scan_reports(artifact_id,scanner,status,created_at,summary)
+		SELECT id, 'osv', ?, CURRENT_TIMESTAMP, '{"HIGH":1}' FROM artifacts WHERE project_id=? AND format=?`, store.ScanSuccess, project, store.FormatPyPI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(who cred, want int64) {
+		t.Helper()
+		var list []ecosystemView
+		if code := e.do(who, "GET", "/api/v1/ecosystems", nil, &list); code != 200 {
+			t.Fatalf("status %d", code)
+		}
+		for _, v := range list {
+			if v.Format == store.FormatPyPI {
+				if v.Vulnerable != want {
+					t.Fatalf("want %d vulnerable packages, got %+v", want, v)
+				}
+				return
+			}
+		}
+		t.Fatal("python missing")
+	}
+	check(alice, 1100)
+	check(bob, 0)
+	e.addArtifact("shared", store.FormatPyPI, "bulk-1001", "2.0.0", false)
+	check(alice, 1099)
+	check(bob, 0)
 }

@@ -101,7 +101,7 @@ var errCookieInternal = errors.New("session lookup failed")
 // from the browser and the request stays anonymous). When the session's
 // expiry moved, the cookie's Max-Age is refreshed.
 func (s *Service) cookiePrincipal(w http.ResponseWriter, r *http.Request) (*Principal, error) {
-	if r.Header.Get("Authorization") != "" || !sessionPath(r.URL.Path) || !HasSessionCookie(r) {
+	if r.Header.Get("Authorization") != "" || (!sessionPath(r.URL.Path) && !sessionDocument(r)) || !HasSessionCookie(r) {
 		return nil, nil
 	}
 	tok := SessionCookie(r)
@@ -134,4 +134,16 @@ func (s *Service) fromTrustedProxy(r *http.Request) bool {
 	}
 	peer, err := netip.ParseAddr(host)
 	return err == nil && s.trusted(peer.Unmap().WithZone(""))
+}
+
+func sessionDocument(r *http.Request) bool {
+	site := r.Header.Get("Sec-Fetch-Site")
+	return r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/ui/") &&
+		r.Header.Get("Sec-Fetch-Dest") == "document" && r.Header.Get("Sec-Fetch-Mode") == "navigate" &&
+		(site == "none" || site == "same-origin") && r.Header.Get("Range") == ""
+}
+
+func AuthenticatedDocument(r *http.Request) bool {
+	p := FromContext(r.Context())
+	return p.Session != 0 && p.Kind == KindUser && CookieAuth(r) && sessionDocument(r)
 }

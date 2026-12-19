@@ -45,9 +45,10 @@ import (
 )
 
 type Server struct {
-	Deps    *app.Deps
-	Handler http.Handler
-	Scanner *scan.Service
+	WarmProjectOverview func(context.Context)
+	Deps                *app.Deps
+	Handler             http.Handler
+	Scanner             *scan.Service
 	// Usage records package downloads asynchronously; Close it after the
 	// HTTP server has drained and before the database is closed.
 	Usage *usage.Recorder
@@ -189,6 +190,7 @@ func New(ctx context.Context, cfg *config.Config, st *store.Store, blobs storage
 	wc.Notify = nt
 	watch.Attach(d, wc)
 
+	management := api.New(d)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 	for _, m := range []app.Module{
@@ -201,8 +203,8 @@ func New(ctx context.Context, cfg *config.Config, st *store.Store, blobs storage
 		sc,
 		storagecfg.NewModule(d, mgr),
 		ssoMod,
-		api.New(d),
-		ui.New(d),
+		management,
+		ui.New(d).WithBootstrap(management.BootstrapData),
 	} {
 		m.Register(mux)
 	}
@@ -237,7 +239,7 @@ func New(ctx context.Context, cfg *config.Config, st *store.Store, blobs storage
 	h = ratelimit.Deadlines(cfg.BodyIdleTimeout(), cfg.WriteIdleTimeout(), h)
 	h = securityHeaders(h)
 	col.Start()
-	return &Server{Deps: d, Handler: logging(log, col, h), Scanner: sc, Usage: rec, Storage: mgr, Notify: nt, Cache: rc, Stats: col,
+	return &Server{WarmProjectOverview: management.WarmProjectOverview, Deps: d, Handler: logging(log, col, h), Scanner: sc, Usage: rec, Storage: mgr, Notify: nt, Cache: rc, Stats: col,
 		Imports: imp, Watch: wc, Limiter: lim, Ban: banner}, nil
 }
 
@@ -345,6 +347,12 @@ func bootstrapAdmin(ctx context.Context, cfg *config.Config, st *store.Store, lo
 		return err
 	}
 	if err := st.CreateUser(ctx, &store.User{Username: cfg.Admin.Username, PasswordHash: h, IsAdmin: true}); err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			u, lookupErr := st.GetUserByName(ctx, cfg.Admin.Username)
+			if lookupErr == nil && u.Username == cfg.Admin.Username && u.Source == store.SourceLocal && u.IsAdmin {
+				return nil
+			}
+		}
 		return err
 	}
 	if generated {

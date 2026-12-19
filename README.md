@@ -150,6 +150,9 @@ docker compose up -d --build --no-deps anchorage   # только Anchorage + в
 (ключ из старого `secret.key` перенесите в `ANCHORAGE_SECRET_KEY`). SQLite на local-path — одна реплика,
 привязанная к узлу; для Kubernetes рекомендуется PostgreSQL. Подробности, бэкапы —
 [docs/STORAGE.md](docs/STORAGE.md#база-метаданных-sqlite-или-postgresql) ([en](docs/en/STORAGE.md#metadata-database-sqlite-or-postgresql)).
+
+Лимит подключений к PostgreSQL на одну реплику задаётся через `database.max_open_conns` или `ANCHORAGE_DB_MAX_OPEN_CONNS`. Ноль или отсутствие настройки сохраняет лимит 25. Учитывайте число реплик и оставляйте запас для фоновых задач и администрирования.
+
 Образ `minio/minio` больше не публикуется на Docker Hub, поэтому локальный S3 в compose — SeaweedFS
 (`chrislusf/seaweedfs:4.47`); подключиться к уже существующему MinIO можно через `ANCHORAGE_S3_*`.
 

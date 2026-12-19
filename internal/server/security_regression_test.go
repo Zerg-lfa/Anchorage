@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -713,8 +714,13 @@ func TestR15XSSAndSecurityHeaders(t *testing.T) {
 		}
 		csp := res.Header.Get("Content-Security-Policy")
 		if p == "/" || p == "/ui/" {
-			if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "'unsafe-eval'") ||
-				strings.Contains(strings.SplitN(csp[strings.Index(csp, "script-src"):], ";", 2)[0], "'unsafe-inline'") {
+			bootstrap := regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllSubmatch(res.Body, -1)
+			if len(bootstrap) != 1 {
+				t.Fatalf("%s: expected one session bootstrap", p)
+			}
+			sum := sha256.Sum256(bootstrap[0][1])
+			policy := "script-src 'self' 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "';"
+			if strings.Count(csp, "script-src") != 1 || !strings.Contains(csp, policy) || strings.Contains(csp, "'unsafe-eval'") {
 				t.Errorf("%s: weak CSP %q", p, csp)
 			}
 		} else if !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
@@ -746,8 +752,13 @@ func TestR15UIScriptsHaveNoHTMLSinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if regexp.MustCompile(`<script(?:\s[^>]*)?>\s*[^<\s]`).Match(idx) || regexp.MustCompile(`\son[a-z]+\s*=`).Match(idx) {
-		t.Fatal("inline script or event handler in index.html (CSP script-src 'self')")
+	bootstrap := regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllSubmatch(idx, -1)
+	if len(bootstrap) != 1 || sinks.Match(bootstrap[0][1]) {
+		t.Fatal("expected a single bootstrap without HTML or code sinks")
+	}
+	rest := bytes.Replace(idx, bootstrap[0][0], nil, 1)
+	if regexp.MustCompile(`(?i)<script(?:\s[^>]*)?>\s*[^<\s]`).Match(rest) || regexp.MustCompile(`(?i)\son[a-z]+\s*=`).Match(idx) {
+		t.Fatal("unexpected inline script or event handler in index.html")
 	}
 }
 
@@ -1056,4 +1067,44 @@ func TestLimitsChangedAtRunTime(t *testing.T) {
 	if c := pull("/v2/zother/app/tags/list"); c != 429 {
 		t.Fatalf("project budget not enforced: %d", c)
 	}
+}
+
+func TestSessionDocument(t *testing.T) {
+	f := newSecFixture(t, nil)
+	admin := login(t, f.r2env, "admin", "Adminpass123")
+	other := login(t, f.r2env, "mallory", "Mallorypass123")
+	f.expect(f.json("PUT", "/api/v1/projects/"+secProject, r2adm, map[string]any{"description": "</script><script>danger()</script>"}), 200, "description")
+	read := func(b *browser, path, site string, want bool) []byte {
+		t.Helper()
+		res := f.expect(f.do("GET", path, "", nil, "Cookie", auth.SessionCookieName+"="+b.cookie,
+			"Sec-Fetch-Dest", "document", "Sec-Fetch-Mode", "navigate", "Sec-Fetch-Site", site), 200, "index")
+		data := regexp.MustCompile(`(?s)<script type="application/json" id="session-data">(.*?)</script>`).FindSubmatch(res.Body)
+		if (data != nil) != want || bytes.Contains(res.Body, []byte(b.cookie)) || bytes.Contains(res.Body, []byte("<script>danger()")) {
+			t.Fatal("unsafe or unexpected document")
+		}
+		link := []byte(`href="#/projects/` + secProject + `"`)
+		if bytes.Contains(res.Body, link) != (want && b == admin) {
+			t.Fatal("wrong project visibility in server-rendered HTML")
+		}
+		if !want {
+			return nil
+		}
+		if res.Header.Get("Cache-Control") != "private, no-store" || res.Header.Get("ETag") != "" || !json.Valid(data[1]) {
+			t.Fatal("invalid personal document")
+		}
+		return data[1]
+	}
+	if data := read(admin, "/", "none", true); !bytes.Contains(data, []byte(secProject)) || !bytes.Contains(data, []byte(`\u003c/script\u003e`)) {
+		t.Fatal("expected admin projects and escaped description")
+	}
+	if data := read(other, "/ui/", "same-origin", true); bytes.Contains(data, []byte(secProject)) || !bytes.Contains(data, []byte(`"name":"mallory"`)) {
+		t.Fatal("wrong project visibility")
+	}
+	read(admin, "/", "cross-site", false)
+	read(admin, "/", "same-site", false)
+	read(admin, "/", "", false)
+	if code, _ := admin.do("POST", "/api/v1/auth/logout", nil); code != 200 && code != 204 {
+		t.Fatal(code)
+	}
+	read(admin, "/", "none", false)
 }

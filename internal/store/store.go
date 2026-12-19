@@ -146,13 +146,17 @@ func Open(path string) (*Store, error) {
 
 func openWithOverviewReaders(path string, split bool) (*Store, error) {
 	s, err := openSQLite(path, func(dsn string) (*sql.DB, error) { return sql.Open("sqlite", dsn) })
-	if err != nil || !split || path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") || strings.ContainsAny(path, "?#%") {
+	if err != nil || path == "" || path == ":memory:" || strings.HasPrefix(path, "file:") || strings.ContainsAny(path, "?#%") {
 		return s, err
 	}
 	readers, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(10000)")
 	if err == nil {
-		readers.SetMaxOpenConns(4)
-		readers.SetMaxIdleConns(4)
+		size := 1
+		if split {
+			size = 4
+		}
+		readers.SetMaxOpenConns(size)
+		readers.SetMaxIdleConns(size)
 		err = readers.Ping()
 		if err != nil {
 			readers.Close()
@@ -221,7 +225,37 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) migrate(ctx context.Context) error {
-	if _, err := s.DB.ExecContext(ctx, s.ddl(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)`)); err != nil {
+	const create = `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)`
+	var applied map[int]bool
+	if s.dialect == dialectPostgres {
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, s.ddl(create)); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+		if err != nil {
+			return err
+		}
+		applied = make(map[int]bool)
+		for rows.Next() {
+			var version int
+			if err := rows.Scan(&version); err != nil {
+				rows.Close()
+				return err
+			}
+			applied[version] = true
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	} else if _, err := s.DB.ExecContext(ctx, create); err != nil {
 		return err
 	}
 	migMu.Lock()
@@ -238,6 +272,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	migMu.Unlock()
 	sort.Slice(ms, func(i, j int) bool { return ms[i].version < ms[j].version })
 	for _, m := range ms {
+		if applied[m.version] {
+			continue
+		}
 		if err := s.applyMigration(ctx, m); err != nil {
 			return err
 		}

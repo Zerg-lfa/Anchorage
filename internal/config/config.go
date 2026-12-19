@@ -47,7 +47,8 @@ type Config struct {
 		Path   string `yaml:"path"` // SQLite file path
 		// DSN is the PostgreSQL connection string, a URL
 		// (postgres://user:pass@host:5432/db?sslmode=require) or key=value.
-		DSN string `yaml:"dsn"`
+		DSN          string `yaml:"dsn"`
+		MaxOpenConns int    `yaml:"max_open_conns"`
 	} `yaml:"database"`
 
 	Storage StorageConfig `yaml:"storage"`
@@ -282,7 +283,11 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	applyEnv(c)
-	for key, dst := range map[string]*int{"ANCHORAGE_S3_DOWNLOAD_LIMIT": &c.Storage.S3.DownloadLimit, "ANCHORAGE_S3_DOWNLOAD_QUEUE": &c.Storage.S3.DownloadQueue} {
+	for key, dst := range map[string]*int{
+		"ANCHORAGE_DB_MAX_OPEN_CONNS": &c.Database.MaxOpenConns,
+		"ANCHORAGE_S3_DOWNLOAD_LIMIT": &c.Storage.S3.DownloadLimit,
+		"ANCHORAGE_S3_DOWNLOAD_QUEUE": &c.Storage.S3.DownloadQueue,
+	} {
 		if v, ok := os.LookupEnv(key); ok {
 			n, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil {
@@ -321,6 +326,9 @@ func (c *Config) Validate() error {
 	case CreationEveryone, CreationAdminOnly:
 	default:
 		return fmt.Errorf("projects.creation_restriction must be %q or %q", CreationEveryone, CreationAdminOnly)
+	}
+	if c.Database.MaxOpenConns < 0 {
+		return fmt.Errorf("database.max_open_conns must not be negative")
 	}
 	switch c.Database.Driver {
 	case "":

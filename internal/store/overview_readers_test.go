@@ -115,15 +115,25 @@ func TestOverviewReaderPool(t *testing.T) {
 	}
 }
 
-func TestOverviewReaderOptIn(t *testing.T) {
+func TestOverviewReaderDefaults(t *testing.T) {
 	for _, path := range []string{":memory:", filepath.Join(t.TempDir(), "db.sqlite")} {
 		s, err := Open(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer s.Close()
-		if (s.versionReaders != nil) != (overviewReaders == "4" && path != ":memory:") {
-			t.Fatalf("unexpected pool for %s", path)
+		if path == ":memory:" {
+			if s.projectReader() != s.DB {
+				t.Fatal("in-memory database must share its connection")
+			}
+			continue
+		}
+		want := 1
+		if overviewReaders == "4" {
+			want = 4
+		}
+		if s.versionReaders == nil || s.versionReaders.Stats().MaxOpenConnections != want {
+			t.Fatalf("expected %d overview readers for %s", want, path)
 		}
 	}
 }
@@ -178,4 +188,48 @@ func BenchmarkOverviewPoolWait(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestProjectAggregateReaderIsolation(t *testing.T) {
+	s, err := openWithOverviewReaders(filepath.Join(t.TempDir(), "projects.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	db := s.projectReader()
+	if db == s.DB || db.Stats().MaxOpenConnections != 1 {
+		t.Fatal("expected a single dedicated reader")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	p := &Project{Name: "reader"}
+	if err := s.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertArtifact(ctx, &Artifact{ProjectID: p.ID, Format: FormatPyPI, Name: "test", Version: "1", Size: 9}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE artifacts SET size=1"); err == nil {
+		t.Fatal("reader accepted a write")
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "UPDATE artifacts SET size=17"); err != nil {
+		t.Fatal(err)
+	}
+	check := func(expected int64) {
+		t.Helper()
+		usage, counts, err := s.ProjectUsageAndCounts(ctx)
+		if err != nil || usage[p.ID] != expected || counts[p.ID] == nil || counts[p.ID].Packages != 1 {
+			t.Fatalf("usage %v counts %v err %v", usage, counts, err)
+		}
+	}
+	check(9)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	check(17)
 }

@@ -239,6 +239,10 @@ curl -s -u alice:PASSWORD $A/api/v1/systeminfo
 `npm_proxy_allowed_hosts` — the same for `npm_proxy_url` (setting `npm_proxy.allowed_hosts`).
 `go_proxy_allowed_hosts` — the same for `go_proxy_url` (setting `go_proxy.allowed_hosts`).
 
+### `GET /api/v1/bootstrap`
+
+The overview loads four fields in one JSON object. The `me`, `systeminfo`, `projects` and `groups` fields match the corresponding GET responses under `/api/v1/` without query parameters. Project and group visibility follows the current user's permissions. The server sends `Cache-Control: private, no-store`. Anonymous requests receive 401 and robots receive 403.
+
 ### `GET /api/v1/me`
 The current account and its roles in projects (`projects`, with the project `kind`). `internal_projects` — internal
 projects available to the user without membership (`read` + `pull`). For a robot — a `robot` field (permissions, expiry);

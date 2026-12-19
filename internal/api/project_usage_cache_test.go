@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"anchorage/internal/app"
 	"anchorage/internal/store"
 	"anchorage/internal/store/storetest"
 )
@@ -141,5 +142,43 @@ func TestProjectAggCacheStaleWhileRevalidate(t *testing.T) {
 			t.Fatalf("background refresh did not update cache; usage=%d", v.usage[pid])
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestOverviewWarmupExpiresBeforeFirstRead(t *testing.T) {
+	st, err := storetest.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(&app.Deps{Store: st})
+	pid := seedProject(t, st, "warm", 1000)
+	m.WarmProjectOverview(t.Context())
+	if m.agg.value == nil || m.agg.value.usage[pid] != 1000 {
+		t.Fatal("missing startup snapshot")
+	}
+	later := seedProject(t, st, "later", 222)
+	m.agg.expiry = time.Now().Add(-time.Minute)
+	got, err := m.agg.get(t.Context(), st)
+	if err != nil || got.usage[later] != 222 {
+		t.Fatalf("first read %v: %v", got, err)
+	}
+}
+
+func TestOverviewWarmupCancelled(t *testing.T) {
+	st, err := storetest.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(&app.Deps{Store: st})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m.WarmProjectOverview(ctx)
+	if m.agg.value != nil {
+		t.Fatal("cancelled warmup cached results")
+	}
+	if _, err := m.agg.get(t.Context(), st); err != nil {
+		t.Fatal(err)
 	}
 }

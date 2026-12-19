@@ -65,3 +65,24 @@ func TestSearchEqualNameAcrossCutoff(t *testing.T) {
 		t.Fatalf("newer match lost at cutoff: %d %+v", code, page.Items)
 	}
 }
+
+func TestSearchBatchedDockerTags(t *testing.T) {
+	e, _ := ecoFixture(t)
+	for _, name := range []string{"batch-one", "batch-two"} {
+		e.addArtifact("shared", store.FormatDocker, name, "sha256:"+name, false)
+	}
+	e.addArtifact("shared", store.FormatPyPI, "batch-three", "1.0", false)
+	var page struct{ Items []artifactView }
+	if code := e.do(alice, "GET", "/api/v1/search?q=batch-", nil, &page); code != 200 || len(page.Items) != 3 {
+		t.Fatalf("unexpected result %d %+v", code, page.Items)
+	}
+	for _, item := range page.Items {
+		want := []string{}
+		if item.Format == store.FormatDocker {
+			want = []string{"latest", "v1"}
+		}
+		if !reflect.DeepEqual(item.Tags, want) {
+			t.Fatalf("%s tags %v, want %v", item.Name, item.Tags, want)
+		}
+	}
+}

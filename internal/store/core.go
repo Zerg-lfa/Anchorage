@@ -590,6 +590,9 @@ func (s *Store) ListUserProjectIDs(ctx context.Context, userID int64) (map[int64
 	if err != nil {
 		return nil, err
 	}
+	if len(all) == 0 {
+		return map[int64]Role{}, nil
+	}
 	own, err := s.ListOwnProjectIDs(ctx, userID)
 	if err != nil {
 		return nil, err

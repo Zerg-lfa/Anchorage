@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"anchorage/internal/auth"
 )
 
 // Class is the budget a request is charged to.
@@ -130,6 +132,8 @@ func (l *Limiter) Throttled() map[string]uint64 {
 func Classify(r *http.Request) Class {
 	p := r.URL.Path
 	switch {
+	case auth.AuthenticatedDocument(r):
+		return ClassAPI
 	case p == "/healthz", p == "/", strings.HasPrefix(p, "/ui/static/"):
 		return ClassNone
 	case expensive(r.Method, p):

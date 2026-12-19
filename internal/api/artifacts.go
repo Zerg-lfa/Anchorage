@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -67,15 +68,18 @@ func (m *Module) tagsOf(ctx context.Context, a *store.Artifact) []string {
 		if rows.Err() == nil {
 			return tags
 		}
-		tags = []string{}
 	}
+	return metadataTags(a)
+}
+
+func metadataTags(a *store.Artifact) []string {
 	var meta struct {
 		Tags []string `json:"tags"`
 	}
 	if len(a.Metadata) > 0 && json.Unmarshal(a.Metadata, &meta) == nil && meta.Tags != nil {
-		tags = meta.Tags
+		return meta.Tags
 	}
-	return tags
+	return []string{}
 }
 
 func (m *Module) view(ctx context.Context, a *store.Artifact, project string) *artifactView {
@@ -294,48 +298,85 @@ func (m *Module) search(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
-	items := []*artifactView{}
-	filter := store.ArtifactFilter{Format: format, Formats: cat, Query: q, TopLevel: !allParam(r), Limit: limit}
+	ids := make([]int64, 0, len(projects))
+	names := make(map[int64]string, len(projects))
 	for _, proj := range projects {
-		if !m.visible(r.Context(), p, proj) || !m.d.Auth.Can(r.Context(), p, proj, auth.ActionRead) {
-			continue
-		}
-		filter.ProjectID = proj.ID
-		arts, err := m.d.Store.ListArtifacts(r.Context(), filter)
-		if err != nil {
-			m.internal(w, r, err)
-			return
-		}
-		if len(arts) == 0 {
-			continue
-		}
-		for _, a := range arts {
-			items = append(items, &artifactView{Artifact: a, Project: proj.Name})
-		}
-		sort.SliceStable(items, func(i, j int) bool {
-			if items[i].Name != items[j].Name {
-				return items[i].Name < items[j].Name
-			}
-			return items[i].UpdatedAt.After(items[j].UpdatedAt)
-		})
-		if len(items) >= limit {
-			clear(items[limit:])
-			items = items[:limit]
-			filter.MaxName = items[limit-1].Name
+		if m.visible(r.Context(), p, proj) && m.d.Auth.Can(r.Context(), p, proj, auth.ActionRead) {
+			ids = append(ids, proj.ID)
+			names[proj.ID] = proj.Name
 		}
 	}
-	for _, item := range items {
-		item.Tags = m.tagsOf(r.Context(), item.Artifact)
-	}
-	if err := m.attachScans(r.Context(), items); err != nil {
+	filter := store.ArtifactFilter{Format: format, Formats: cat, Query: q, TopLevel: !allParam(r), Limit: limit}
+	ctx := r.Context()
+	key := fmt.Sprintf("%#v:%v:%d", filter, ids, m.d.Store.PackageRevision())
+	shared, err := sharedRead(ctx, &m.searches, key, func() ([]*artifactView, error) {
+		return m.searchArtifacts(ctx, ids, filter)
+	})
+	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
-	if err := m.attachDockerTotals(r.Context(), items); err != nil {
-		m.internal(w, r, err)
-		return
+	items := make([]artifactView, len(shared))
+	for i, item := range shared {
+		items[i] = *item
+		items[i].Project = names[item.ProjectID]
 	}
 	app.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+}
+
+func (m *Module) searchArtifacts(ctx context.Context, ids []int64, filter store.ArtifactFilter) ([]*artifactView, error) {
+	var arts []*store.Artifact
+	limit := filter.Limit
+	for _, id := range ids {
+		filter.ProjectID = id
+		batch, err := m.d.Store.ListArtifacts(ctx, filter)
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		arts = append(arts, batch...)
+		sort.SliceStable(arts, func(i, j int) bool {
+			if arts[i].Name != arts[j].Name {
+				return arts[i].Name < arts[j].Name
+			}
+			return arts[i].UpdatedAt.After(arts[j].UpdatedAt)
+		})
+		if len(arts) >= limit {
+			clear(arts[limit:])
+			arts = arts[:limit]
+			filter.MaxName = arts[limit-1].Name
+		}
+	}
+	var dockerIDs []int64
+	for _, a := range arts {
+		if a.Format == store.FormatDocker {
+			dockerIDs = append(dockerIDs, a.ID)
+		}
+	}
+	tags, tagErr := m.d.Store.DockerTagsOf(ctx, dockerIDs)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	items := make([]*artifactView, 0, len(arts))
+	for _, a := range arts {
+		list := tags[a.ID]
+		if tagErr != nil && a.Format == store.FormatDocker {
+			list = metadataTags(a)
+		}
+		if list == nil {
+			list = []string{}
+		}
+		items = append(items, &artifactView{Artifact: a, Tags: list})
+	}
+	if err := m.attachScans(ctx, items); err != nil {
+		return nil, err
+	}
+	if err := m.attachDockerTotals(ctx, items); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // ---------- audit ----------

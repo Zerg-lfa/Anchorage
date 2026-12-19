@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"anchorage/internal/store"
 )
 
 // R2-1: 1 MiB quota, 20 upload sessions opened in advance, then 20 parallel
@@ -32,41 +34,58 @@ func TestQuotaParallelStreamedUploads(t *testing.T) {
 			var wg sync.WaitGroup
 			start := make(chan struct{})
 			codes := make([]int, n)
+			retry := make([]bool, n)
+			patch := func(i int) {
+				codes[i] = 0
+				pr, pw := io.Pipe()
+				go func() {
+					<-start
+					// Trickle the body so that all requests overlap.
+					for off := 0; off < len(chunk); off += 60 << 10 {
+						if _, err := pw.Write(chunk[off : off+60<<10]); err != nil {
+							return
+						}
+						time.Sleep(time.Millisecond)
+					}
+					pw.Close()
+				}()
+				var body io.Reader = pr
+				req, _ := http.NewRequest("PATCH", locs[i], body)
+				if !streamed {
+					req.ContentLength = int64(len(chunk))
+				}
+				req.SetBasicAuth("dev", testPassword)
+				res, err := http.DefaultTransport.RoundTrip(req)
+				if err != nil {
+					pr.CloseWithError(err)
+					return
+				}
+				io.Copy(io.Discard, res.Body)
+				res.Body.Close()
+				pr.CloseWithError(io.ErrClosedPipe)
+				codes[i] = res.StatusCode
+				retry[i] = e.d.Store.Dialect() == store.DriverPostgres && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") == "1"
+			}
 			for i := range locs {
 				wg.Add(1)
 				go func(i int) {
 					defer wg.Done()
-					pr, pw := io.Pipe()
-					go func() {
-						<-start
-						// Trickle the body so that all requests overlap.
-						for off := 0; off < len(chunk); off += 60 << 10 {
-							if _, err := pw.Write(chunk[off : off+60<<10]); err != nil {
-								return
-							}
-							time.Sleep(time.Millisecond)
-						}
-						pw.Close()
-					}()
-					var body io.Reader = pr
-					req, _ := http.NewRequest("PATCH", locs[i], body)
-					if !streamed {
-						req.ContentLength = int64(len(chunk))
-					}
-					req.SetBasicAuth("dev", testPassword)
-					res, err := http.DefaultTransport.RoundTrip(req)
-					if err != nil {
-						pr.CloseWithError(err)
-						return
-					}
-					io.Copy(io.Discard, res.Body)
-					res.Body.Close()
-					pr.CloseWithError(io.ErrClosedPipe)
-					codes[i] = res.StatusCode
+					patch(i)
 				}(i)
 			}
 			close(start)
 			wg.Wait()
+			waited := false
+			for i, again := range retry {
+				if !again {
+					continue
+				}
+				if !waited {
+					time.Sleep(time.Second)
+					waited = true
+				}
+				patch(i)
+			}
 			accepted := 0
 			for i, c := range codes {
 				switch c {

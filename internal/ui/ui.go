@@ -25,26 +25,32 @@ package ui
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"anchorage/docs"
+	"anchorage/internal/api"
 	"anchorage/internal/app"
+	"anchorage/internal/auth"
 )
 
 //go:embed static/index.html static/i18n.js static/app.js static/admin-*.js static/upstream.js static/app.css static/fonts static/favicon.svg static/favicon-32.png static/apple-touch-icon.png
 var files embed.FS
 
-const indexCSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const indexCSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-XDPoja9hfrpQXUtLIZZBqD7Fh1ICzUIDlmf2frO2Ffg='; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 const (
 	cacheImmutable  = "public, max-age=31536000, immutable"
@@ -66,9 +72,33 @@ var staticTypes = map[string]string{
 
 // asset is one prepared static file.
 type asset struct {
-	body  []byte
-	ctype string
-	etag  string
+	body       []byte
+	ctype      string
+	etag       string
+	compressed *asset
+}
+
+func staticAsset(body []byte, ctype string) *asset {
+	sum := sha256.Sum256(body)
+	return &asset{body: body, ctype: ctype, etag: `"` + hex.EncodeToString(sum[:16]) + `"`}
+}
+
+func acceptsGzip(headers []string) bool {
+	for _, header := range headers {
+		for part := range strings.SplitSeq(header, ",") {
+			coding, params, hasParams := strings.Cut(part, ";")
+			if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+				continue
+			}
+			if !hasParams {
+				return true
+			}
+			key, value, ok := strings.Cut(params, "=")
+			quality, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			return ok && strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && quality > 0 && quality <= 1
+		}
+	}
+	return false
 }
 
 // bundle is the static content prepared once at startup.
@@ -109,12 +139,23 @@ func newBundle(fsys fs.FS) (*bundle, error) {
 			return nil, err
 		}
 		raw[n] = b
+	}
+	if css := raw["app.css"]; len(css) > 0 && !bytes.Contains(bytes.ToLower(css), []byte("</style")) {
+		link := []byte(`<link rel="stylesheet" href="/ui/static/app.css">`)
+		raw["index.html"] = bytes.Replace(raw["index.html"], link, bytes.Join([][]byte{[]byte("<style>"), css, []byte("</style>")}, nil), 1)
+	}
+	for _, n := range names {
 		h.Write([]byte(n))
 		h.Write([]byte{0})
-		h.Write(b)
+		h.Write(raw[n])
 		h.Write([]byte{0})
 	}
 	bu := &bundle{version: hex.EncodeToString(h.Sum(nil))[:16], assets: make(map[string]*asset, len(names))}
+	var compressed bytes.Buffer
+	writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
 	for _, n := range names {
 		b := raw[n]
 		switch n {
@@ -131,8 +172,21 @@ func newBundle(fsys fs.FS) (*bundle, error) {
 		if ct == "" {
 			ct = "application/octet-stream"
 		}
-		sum := sha256.Sum256(b)
-		bu.assets[n] = &asset{body: b, ctype: ct, etag: `"` + hex.EncodeToString(sum[:16]) + `"`}
+		a := staticAsset(b, ct)
+		if ext := path.Ext(n); ext == ".js" || ext == ".css" || n == "index.html" {
+			compressed.Reset()
+			writer.Reset(&compressed)
+			if _, err := writer.Write(b); err != nil {
+				return nil, err
+			}
+			if err := writer.Close(); err != nil {
+				return nil, err
+			}
+			if compressed.Len() < len(b) {
+				a.compressed = staticAsset(bytes.Clone(compressed.Bytes()), ct)
+			}
+		}
+		bu.assets[n] = a
 	}
 	if bu.index == nil {
 		return nil, fs.ErrNotExist
@@ -141,8 +195,9 @@ func newBundle(fsys fs.FS) (*bundle, error) {
 }
 
 type Module struct {
-	d *app.Deps
-	b *bundle
+	bootstrap func(*http.Request) (*api.Bootstrap, error)
+	d         *app.Deps
+	b         *bundle
 }
 
 func New(d *app.Deps) *Module {
@@ -190,6 +245,19 @@ func (m *Module) serveStatic(w http.ResponseWriter, r *http.Request) {
 	} else {
 		h.Set("Cache-Control", cacheRevalidate)
 	}
+	serveAsset(w, r, name, a)
+}
+
+func serveAsset(w http.ResponseWriter, r *http.Request, name string, a *asset) {
+	h := w.Header()
+	if a.compressed != nil {
+		h.Add("Vary", "Accept-Encoding")
+		if r.Header.Get("Range") == "" && acceptsGzip(r.Header.Values("Accept-Encoding")) {
+			a = a.compressed
+			h.Set("Content-Encoding", "gzip")
+			h.Set("Content-Length", strconv.Itoa(len(a.body)))
+		}
+	}
 	h.Set("Content-Type", a.ctype)
 	h.Set("ETag", a.etag)
 	if path.Ext(name) == ".svg" {
@@ -206,10 +274,17 @@ func (m *Module) serveIndex(w http.ResponseWriter, r *http.Request) {
 	securityHeaders(w)
 	h := w.Header()
 	h.Set("Content-Security-Policy", indexCSP)
-	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", cacheRevalidate)
-	h.Set("ETag", m.b.assets["index.html"].etag)
-	http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(m.b.index))
+	h.Add("Vary", "Cookie")
+	if auth.CookieAuth(r) && auth.SessionCookie(r) != "" {
+		h.Set("Cache-Control", "private, no-store")
+		h.Add("Server-Timing", "session-cookie")
+		if m.bootstrap != nil && auth.AuthenticatedDocument(r) {
+			m.streamIndex(w, r)
+			return
+		}
+	}
+	serveAsset(w, r, "index.html", m.b.assets["index.html"])
 }
 
 type docEntry struct {
@@ -244,4 +319,53 @@ func getDoc(w http.ResponseWriter, r *http.Request) {
 	// The markdown is data for the SPA, never a document to render directly.
 	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox")
 	_, _ = w.Write(body)
+}
+
+func (m *Module) WithBootstrap(load func(*http.Request) (*api.Bootstrap, error)) *Module {
+	m.bootstrap = load
+	return m
+}
+
+func (m *Module) streamIndex(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Add("Vary", "Accept-Encoding")
+	var out io.Writer = w
+	var gz *gzip.Writer
+	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		h.Set("Content-Encoding", "gzip")
+		gz, _ = gzip.NewWriterLevel(w, gzip.BestSpeed)
+		defer gz.Close()
+		out = gz
+	}
+	head, rest, _ := bytes.Cut(m.b.index, []byte(`<main id="app" tabindex="-1">`))
+	loading, tail, _ := bytes.Cut(rest, []byte("</main>"))
+	if _, err := out.Write(bytes.Replace(head, []byte("<html "), []byte("<html data-bootstrap "), 1)); err != nil {
+		return
+	}
+	if gz != nil && gz.Flush() != nil {
+		return
+	}
+	if err := http.NewResponseController(w).Flush(); err != nil && r.Context().Err() != nil {
+		return
+	}
+	io.WriteString(out, `<main id="app" tabindex="-1">`)
+	var payload []byte
+	content := loading
+	if data, err := m.bootstrap(r); err == nil {
+		if encoded, err := json.Marshal(data); err == nil {
+			payload = encoded
+			if cards := renderOverview(data); len(cards) != 0 {
+				content = cards
+			}
+		}
+	}
+	out.Write(content)
+	io.WriteString(out, "</main>")
+	if payload != nil {
+		io.WriteString(out, `<script type="application/json" id="session-data">`)
+		out.Write(payload)
+		io.WriteString(out, "</script>")
+	}
+	out.Write(tail)
 }

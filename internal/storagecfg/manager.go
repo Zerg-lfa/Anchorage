@@ -265,6 +265,9 @@ func (m *Manager) importIfEmpty(ctx context.Context, kind string, s Settings) (*
 		}
 		b := &store.StorageBackend{Kind: kind, Name: "Основное (из конфигурации)", Config: raw, Active: true}
 		if err := m.st.CreateStorageBackend(ctx, b); err != nil {
+			if errors.Is(err, store.ErrConflict) {
+				return m.st.ActiveStorageBackend(ctx)
+			}
 			return nil, fmt.Errorf("import storage backend: %w", err)
 		}
 		m.log.Info("storage: imported the configured storage as the active backend", "kind", kind, "location", s.Location(kind))

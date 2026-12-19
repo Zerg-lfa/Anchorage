@@ -2,10 +2,14 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"anchorage/internal/app"
 	"anchorage/internal/auth"
@@ -295,7 +299,7 @@ func newerArtifact(eco string, a, b store.PackageVersion, comparisons map[[2]str
 	return a.ID > b.ID
 }
 
-func summarizeEcosystem(eco string, blocks [][]store.PackageVersion) (versions, packages int64, latestIDs []int64) {
+func (v *versionSummary) collector(eco string) func(store.PackageVersion) {
 	type candidate struct {
 		art    store.PackageVersion
 		stable bool
@@ -303,27 +307,25 @@ func summarizeEcosystem(eco string, blocks [][]store.PackageVersion) (versions, 
 	}
 	byName := make(map[string]candidate)
 	comparisons := make(map[[2]string]int)
-	for _, arts := range blocks {
-		versions += int64(len(arts))
-		for _, a := range arts {
-			best, ok := byName[a.Name]
-			if !ok {
-				byName[a.Name] = candidate{a, stableVersion(eco, a.Version), len(latestIDs)}
-				latestIDs = append(latestIDs, a.ID)
-				continue
-			}
-			newer := newerArtifact(eco, a, best.art, comparisons)
-			if !newer && best.stable {
-				continue
-			}
-			stable := stableVersion(eco, a.Version)
-			if stable && !best.stable || stable == best.stable && newer {
-				byName[a.Name] = candidate{a, stable, best.index}
-				latestIDs[best.index] = a.ID
-			}
+	return func(a store.PackageVersion) {
+		v.versions++
+		best, ok := byName[a.Name]
+		if !ok {
+			byName[a.Name] = candidate{a, stableVersion(eco, a.Version), len(v.latest)}
+			v.latest = append(v.latest, a.ID)
+			v.packages++
+			return
+		}
+		newer := newerArtifact(eco, a, best.art, comparisons)
+		if !newer && best.stable {
+			return
+		}
+		stable := stableVersion(eco, a.Version)
+		if stable && !best.stable || stable == best.stable && newer {
+			byName[a.Name] = candidate{a, stable, best.index}
+			v.latest[best.index] = a.ID
 		}
 	}
-	return versions, int64(len(latestIDs)), latestIDs
 }
 
 func (m *Module) listEcosystems(w http.ResponseWriter, r *http.Request) {
@@ -333,20 +335,31 @@ func (m *Module) listEcosystems(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
-	summaries, err := m.overviewVersions(ctx, ids)
+	scope := scopeKey(ids, m.d.Store.PackageRevision())
+	key := fmt.Sprintf("%x:%d", scope.scope, scope.revision)
+	out, err := sharedRead(ctx, &m.overview.flight, key, func() ([]*ecosystemView, error) {
+		return m.loadEcosystems(ctx, ids)
+	})
 	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
+	app.WriteJSON(w, http.StatusOK, out)
+}
+
+func (m *Module) loadEcosystems(ctx context.Context, ids []int64) ([]*ecosystemView, error) {
+	summaries, err := m.overviewVersions(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
 	out := []*ecosystemView{}
 	for i, e := range store.Ecosystems {
 		latestIDs := summaries[i].latest
-		v := &ecosystemView{Ecosystem: e, Versions: summaries[i].versions, Packages: int64(len(latestIDs))}
+		v := &ecosystemView{Ecosystem: e, Versions: summaries[i].versions, Packages: summaries[i].packages}
 		out = append(out, v)
 		ok, err := m.d.Store.LatestSuccessfulScanReports(ctx, latestIDs)
 		if err != nil {
-			m.internal(w, r, err)
-			return
+			return nil, err
 		}
 		for _, rep := range ok {
 			if hasFindings(rep) {
@@ -355,12 +368,11 @@ func (m *Module) listEcosystems(w http.ResponseWriter, r *http.Request) {
 		}
 		if e.ID == store.EcosystemNode {
 			if v.Frameworks, err = m.frameworkCounts(ctx, latestIDs); err != nil {
-				m.internal(w, r, err)
-				return
+				return nil, err
 			}
 		}
 	}
-	app.WriteJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 func hasFindings(rep *store.ScanReport) bool {
@@ -484,6 +496,51 @@ func (m *Module) packageGroups(ctx context.Context, eco store.Ecosystem, ids []i
 		}
 		return groupPackages(eco.ID, arts), nil
 	}
+	if q != "" {
+		return m.packageSummaries(ctx, eco, ids, q)
+	}
+	return m.catalog.get(ctx, eco.ID, scopeKey(ids, m.d.Store.PackageRevision()), m.d.Store.Dialect() == store.DriverSQLite, func() ([]*pkgGroup, error) {
+		return m.packageSummaries(ctx, eco, ids, "")
+	})
+}
+
+const catalogTTL = 3 * time.Second
+
+type catalogReads struct {
+	flight singleflight.Group
+	last   atomic.Pointer[catalogSnapshot]
+}
+
+type catalogSnapshot struct {
+	key     string
+	expires time.Time
+	groups  []*pkgGroup
+}
+
+func (c *catalogReads) get(ctx context.Context, ecosystem string, scope overviewKey, reuse bool, load func() ([]*pkgGroup, error)) ([]*pkgGroup, error) {
+	key := fmt.Sprintf("%s:%x:%d", ecosystem, scope.scope, scope.revision)
+	return sharedRead(ctx, &c.flight, key, func() ([]*pkgGroup, error) {
+		if !reuse {
+			return load()
+		}
+		if last := c.last.Load(); last != nil && last.key == key && time.Now().Before(last.expires) {
+			return last.groups, nil
+		}
+		groups, err := load()
+		if err == nil && len(groups) <= 2048 {
+			links := 0
+			for _, g := range groups {
+				links += len(g.summary.repos)
+			}
+			if links <= 16384 {
+				c.last.Store(&catalogSnapshot{key, time.Now().Add(catalogTTL), groups})
+			}
+		}
+		return groups, err
+	})
+}
+
+func (m *Module) packageSummaries(ctx context.Context, eco store.Ecosystem, ids []int64, q string) ([]*pkgGroup, error) {
 	byName := make(map[string]*pkgGroup)
 	comparisons := make(map[[2]string]int)
 	var groups []*pkgGroup

@@ -7,19 +7,107 @@
 <meta name="theme-color" content="#ebe2ce" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0e0c0b" media="(prefers-color-scheme: dark)">
 <title>Anchorage — реестр артефактов</title>
+<script>
+let initialSession = null;
+const personalDocument = document.documentElement.hasAttribute('data-bootstrap');
+function discardOverview() {
+  document.documentElement.removeAttribute('data-show-overview');
+  document.querySelector('.early-overview')?.remove();
+}
+try {
+  if (!sessionStorage.getItem('anchorage.auth')) {
+    const epoch = localStorage.getItem('anchorage.authEpoch');
+    const requests = new Map();
+    const get = path => fetch(path, {
+      credentials: 'same-origin', cache: 'no-store', priority: 'high',
+      headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' }
+    }).catch(() => null);
+    initialSession = { epoch, requests, started: performance.now() };
+    const overview = !location.hash || location.hash === '#/';
+    const changedDuringNavigation = epoch && Number(epoch.split('.')[0]) >= Math.floor(performance.timeOrigin);
+    const embedded = personalDocument && !changedDuringNavigation;
+    initialSession.readDocument = embedded;
+    if (embedded && overview) {
+      document.documentElement.setAttribute('data-show-overview', '');
+      const guard = new AbortController();
+      const discard = () => {
+        guard.abort();
+        discardOverview();
+      };
+      window.addEventListener('storage', event => {
+        if (!event.key || event.key === 'anchorage.authEpoch') discard();
+      }, {signal: guard.signal});
+      window.addEventListener('pagehide', discard, {signal: guard.signal});
+      const timer = setTimeout(discard, 5000);
+      guard.signal.addEventListener('abort', () => clearTimeout(timer));
+      initialSession.discardLinks = discard;
+    }
+    if (embedded || (overview && performance.getEntriesByType('navigation')[0]?.serverTiming?.some(t => t.name === 'session-cookie'))) {
+      const read = async () => {
+        if (embedded) {
+          await new Promise(resolve => document.addEventListener('readystatechange', resolve, { once: true }));
+          const element = document.getElementById('session-data');
+          if (element) {
+            element.remove();
+            try { return JSON.parse(element.textContent); } catch { discardOverview(); }
+          } else discardOverview();
+        }
+        const response = await get('/api/v1/bootstrap');
+        if (response?.status === 429 || response?.status === 503) {
+          return { status: response.status, retryAfter: response.headers.get('Retry-After') };
+        }
+        if (!response?.ok) return null;
+        return response.json();
+      };
+      initialSession.bootstrap = read().then(data => {
+        if (data?.status === 429 || data?.status === 503) return data;
+        if (data?.me?.kind !== 'user' || !data.systeminfo || !Array.isArray(data.projects) || !Array.isArray(data.groups)) {
+          if (embedded) discardOverview();
+          return null;
+        }
+        if (embedded && initialSession?.requests === requests && data.me.session && !data.systeminfo.limited &&
+            localStorage.getItem('anchorage.authEpoch') === epoch && performance.now() - initialSession.started <= 5000) {
+          initialSession.embedded = true;
+        } else if (embedded) discardOverview();
+        return new Map(['me', 'systeminfo', 'projects', 'groups'].map(key => ['/api/v1/' + key, data[key]]));
+      }).catch(() => {
+        if (embedded) discardOverview();
+        return null;
+      });
+    } else {
+      const start = path => requests.set(path, get(path));
+      start('/api/v1/me');
+      start('/api/v1/systeminfo');
+      if (overview) Promise.all(requests.values()).then(responses => {
+        if (initialSession?.requests !== requests || !responses.every(r => r?.ok)) return;
+        if (location.hash && location.hash !== '#/') return;
+        if (localStorage.getItem('anchorage.authEpoch') !== epoch) return;
+        start('/api/v1/projects');
+        start('/api/v1/groups');
+      }).catch(() => {});
+    }
+  }
+} catch {}
+if (personalDocument) {
+  document.addEventListener('readystatechange', () => {
+    if (!initialSession?.readDocument) document.getElementById('session-data')?.remove();
+    if (!document.documentElement.hasAttribute('data-show-overview')) discardOverview();
+  }, { once: true });
+}
+</script>
+<style>html:not([data-show-overview]) .early-overview { display:none }</style>
+<noscript><style>html:not([data-show-overview]) .early-overview { display:block }</style></noscript>
 <link rel="icon" href="/ui/static/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/ui/static/favicon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/ui/static/apple-touch-icon.png">
-<link rel="preload" href="/ui/static/fonts/spectral-sc-cyrillic-600.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/ui/static/fonts/spectral-sc-latin-600.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/ui/static/app.css">
 <script src="/ui/static/i18n.js" defer></script>
 <script src="/ui/static/app.js" defer></script>
-<script src="/ui/static/admin-auth.js" defer></script>
-<script src="/ui/static/admin-access.js" defer></script>
-<script src="/ui/static/admin-storage.js" defer></script>
-<script src="/ui/static/admin-settings.js" defer></script>
-<script src="/ui/static/upstream.js" defer></script>
+<meta id="admin-auth" content="/ui/static/admin-auth.js">
+<meta id="admin-access" content="/ui/static/admin-access.js">
+<meta id="admin-storage" content="/ui/static/admin-storage.js">
+<meta id="admin-settings" content="/ui/static/admin-settings.js">
+<meta id="upstream" content="/ui/static/upstream.js">
+<link rel="stylesheet" href="/ui/static/app.css">
 </head>
 <body>
 <a class="skip" href="#app" id="skip">Перейти к содержимому</a>

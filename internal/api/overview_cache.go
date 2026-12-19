@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"anchorage/internal/store"
 )
 
@@ -19,6 +21,7 @@ const (
 )
 
 type overviewKey struct {
+	scans    [32]byte
 	scope    [32]byte
 	revision uint64
 }
@@ -38,6 +41,7 @@ func scopeKey(ids []int64, revision uint64) overviewKey {
 }
 
 type versionSummary struct {
+	packages int64
 	versions int64
 	latest   []int64
 }
@@ -50,6 +54,7 @@ type overviewEntry struct {
 }
 
 type overviewCache struct {
+	flight  singleflight.Group
 	mu      sync.Mutex
 	entries map[overviewKey]*overviewEntry
 }
@@ -132,14 +137,30 @@ func (c *overviewCache) get(ctx context.Context, key overviewKey, load func() ([
 
 func (m *Module) overviewVersions(ctx context.Context, ids []int64) ([]versionSummary, error) {
 	s := m.d.Store
-	return m.overview.get(ctx, scopeKey(ids, s.PackageRevision()), func() ([]versionSummary, error) {
+	key := scopeKey(ids, s.PackageRevision())
+	scanned, err := s.OverviewScanCandidates(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	key.scans = scopeKey(scanned, 0).scope
+	return m.overview.get(ctx, key, func() ([]versionSummary, error) {
 		out := make([]versionSummary, len(store.Ecosystems))
 		for i, e := range store.Ecosystems {
-			arts, err := s.ListFormatVersions(ctx, e.Format, ids)
+			filter := scanned
+			if e.ID == store.EcosystemNode {
+				filter = nil
+			}
+			v := &out[i]
+			err := s.VisitFormatVersions(ctx, e.Format, ids, filter, v.collector(e.ID))
 			if err != nil {
 				return nil, err
 			}
-			out[i].versions, _, out[i].latest = summarizeEcosystem(e.ID, arts)
+			if filter != nil {
+				v.versions, v.packages, err = s.CountFormatVersions(ctx, e.Format, ids)
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 		return out, nil
 	})

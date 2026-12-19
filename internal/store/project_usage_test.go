@@ -5,9 +5,6 @@ import (
 	"testing"
 )
 
-// The batch UsageByProject / CountArtifactsByProject must return exactly what
-// the per-project QuotaUsage / CountArtifacts return for every project — they
-// replace an N+1 in the projects list and must not change the numbers.
 func TestBatchUsageAndCountsMatchPerProject(t *testing.T) {
 	ctx := context.Background()
 	open := testDBOpener(t)
@@ -63,15 +60,14 @@ func TestBatchUsageAndCountsMatchPerProject(t *testing.T) {
 	b := mk("beta")
 	pkg(b, FormatComposer, "monolog/monolog", "3.5.0", 2048)
 	pkg(b, FormatGo, "example.com/mod", "v1.2.3", 777)
+	pkg(b, FormatPyPI, "requests", "2.31.0", 11)
+	pkg(b, FormatPyPI, "second", "2.31.0", 17)
+	image(a, "another", "sha256:third", img)
 
 	// Project C: empty.
 	c := mk("gamma")
 
-	usage, err := s.UsageByProject(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	counts, err := s.CountArtifactsByProject(ctx)
+	usage, counts, err := s.ProjectUsageAndCounts(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

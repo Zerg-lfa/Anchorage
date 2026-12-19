@@ -60,13 +60,17 @@ func (m *Module) visibleGroupCounts(r *http.Request) (map[int64]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	return projectGroupCounts(projs), nil
+}
+
+func projectGroupCounts(projs []*store.Project) map[int64]int {
 	counts := map[int64]int{}
 	for _, p := range projs {
 		if p.GroupID != nil {
 			counts[*p.GroupID]++
 		}
 	}
-	return counts, nil
+	return counts
 }
 
 // groupNames maps group ID to name (for project views).
@@ -88,12 +92,19 @@ func (m *Module) listGroups(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
+	if len(gs) == 0 {
+		app.WriteJSON(w, http.StatusOK, []*groupView{})
+		return
+	}
 	counts, err := m.visibleGroupCounts(r)
 	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
-	admin := principal(r).Has(auth.CapGroups)
+	app.WriteJSON(w, http.StatusOK, groupViews(gs, counts, principal(r).Has(auth.CapGroups)))
+}
+
+func groupViews(gs []*store.Group, counts map[int64]int, admin bool) []*groupView {
 	out := []*groupView{}
 	for _, g := range gs {
 		n := counts[g.ID]
@@ -102,7 +113,7 @@ func (m *Module) listGroups(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, newGroupView(g, n))
 	}
-	app.WriteJSON(w, http.StatusOK, out)
+	return out
 }
 
 func (m *Module) getGroup(w http.ResponseWriter, r *http.Request) {

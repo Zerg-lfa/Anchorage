@@ -48,6 +48,10 @@ func checkPassword(pw string) error {
 // ---------- system / me ----------
 
 func (m *Module) systemInfo(w http.ResponseWriter, r *http.Request) {
+	app.WriteJSON(w, http.StatusOK, m.systemInfoData(r))
+}
+
+func (m *Module) systemInfoData(r *http.Request) map[string]any {
 	// Login required (ui.anonymous_browse off): an anonymous caller (the
 	// login window) gets only what the login page needs.
 	if c := m.d.Config; c != nil && !c.UI.AnonymousBrowse && !auth.FromContext(r.Context()).Authenticated() {
@@ -57,8 +61,7 @@ func (m *Module) systemInfo(w http.ResponseWriter, r *http.Request) {
 				info["ui_language"] = set.UILanguage
 			}
 		}
-		app.WriteJSON(w, http.StatusOK, info)
-		return
+		return info
 	}
 	info := map[string]any{"anonymous_browse": m.d.Config == nil || m.d.Config.UI.AnonymousBrowse, "version": Version, "storage_driver": "", "external_url": "", "scanner_enabled": false,
 		"formats":      []string{store.FormatDocker, store.FormatPyPI, store.FormatComposer, store.FormatGo, store.FormatNpm},
@@ -89,7 +92,7 @@ func (m *Module) systemInfo(w http.ResponseWriter, r *http.Request) {
 			info["robot_name_separator"] = set.RobotNameSeparator
 		}
 	}
-	app.WriteJSON(w, http.StatusOK, info)
+	return info
 }
 
 type projectRole struct {
@@ -114,6 +117,16 @@ func (m *Module) me(w http.ResponseWriter, r *http.Request) {
 		deny(w, r)
 		return
 	}
+	out, err := m.profileData(r, nil, nil)
+	if err != nil {
+		m.storeErr(w, r, err, "user")
+		return
+	}
+	app.WriteJSON(w, http.StatusOK, out)
+}
+
+func (m *Module) profileData(r *http.Request, all []*store.Project, roles map[int64]store.Role) (map[string]any, error) {
+	p := principal(r)
 	out := map[string]any{"kind": p.Kind, "name": p.Name, "is_admin": p.IsAdmin}
 	switch p.Kind {
 	case auth.KindUser:
@@ -129,8 +142,7 @@ func (m *Module) me(w http.ResponseWriter, r *http.Request) {
 		}
 		groups, err := m.d.Store.UserGroupsOf(r.Context(), p.User.ID)
 		if err != nil {
-			m.internal(w, r, err)
-			return
+			return nil, err
 		}
 		gv := make([]groupRef, 0, len(groups))
 		for _, g := range groups {
@@ -140,25 +152,19 @@ func (m *Module) me(w http.ResponseWriter, r *http.Request) {
 		out["session"] = p.Session != 0
 		u, err := m.d.Store.GetUserCached(r.Context(), p.User.ID)
 		if err != nil {
-			m.storeErr(w, r, err, "user")
-			return
+			return nil, err
 		}
 		out["user"] = u
 		out["language"] = u.Language
-		roles, err := m.d.Store.ListUserProjectIDs(r.Context(), u.ID)
-		if err != nil {
-			m.internal(w, r, err)
-			return
+		if roles == nil {
+			all, roles, err = m.listableProjects(r)
+			if err != nil {
+				return nil, err
+			}
 		}
 		allRoles, err := m.d.Store.ListUserProjectRoles(r.Context(), u.ID)
 		if err != nil {
-			m.internal(w, r, err)
-			return
-		}
-		all, err := m.d.Store.ListProjects(r.Context())
-		if err != nil {
-			m.internal(w, r, err)
-			return
+			return nil, err
 		}
 		list := make([]projectRole, 0, len(roles))
 		internal := []internalProject{}
@@ -178,7 +184,7 @@ func (m *Module) me(w http.ResponseWriter, r *http.Request) {
 		out["projects"] = []projectRole{}
 		out["internal_projects"] = []internalProject{}
 	}
-	app.WriteJSON(w, http.StatusOK, out)
+	return out, nil
 }
 
 func (m *Module) changeOwnPassword(w http.ResponseWriter, r *http.Request) {

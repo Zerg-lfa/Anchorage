@@ -244,7 +244,11 @@ func (s *Store) SetArtifactMetadata(ctx context.Context, id int64, meta json.Raw
 		meta = json.RawMessage(`{}`)
 	}
 	res, err := s.DB.ExecContext(ctx, `UPDATE artifacts SET metadata=?, updated_at=? WHERE id=?`, string(meta), now(), id)
-	return affected(res, err)
+	err = affected(res, err)
+	if err == nil {
+		s.packageRevision.Add(1)
+	}
+	return err
 }
 
 // NpmHostedNames returns the hosted npm package names of a project that

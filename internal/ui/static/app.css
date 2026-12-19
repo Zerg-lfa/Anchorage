@@ -113,7 +113,6 @@
   --fill-hover: #2c2723;
   --sidebar-bg: #131110;
   --sidebar-glass: rgb(19 17 16 / 86%);
-  --topbar-glass: rgb(14 12 11 / 82%);
   --border: #332d28;         /* hairline dividers (non-essential) */
   --border-strong: #7a6d60;  /* input boundary, seal outline (>= 3:1) */
   --text: #eee5d3;           /* parchment */
@@ -177,7 +176,6 @@
     --fill-hover: #e5dbc5;
     --sidebar-bg: #e2d8c2;
     --sidebar-glass: rgb(226 216 194 / 88%);
-    --topbar-glass: rgb(235 226 206 / 84%);
     --border: #d0c3a8;
     --border-strong: #6f6150;
     --text: #1b1410;
@@ -222,7 +220,6 @@
     --fill-hover: #e5dbc5;
     --sidebar-bg: #e2d8c2;
     --sidebar-glass: rgb(226 216 194 / 88%);
-    --topbar-glass: rgb(235 226 206 / 84%);
     --border: #d0c3a8;
     --border-strong: #6f6150;
     --text: #1b1410;
@@ -373,14 +370,6 @@ button.sb-disclosure:hover { color: var(--text); background: var(--surface); }
   position: sticky; top: 0; z-index: 10; height: var(--topbar-h);
   display: flex; align-items: center; gap: 8px; padding: 0 20px;
   background: var(--bg); border-bottom: 1px solid var(--border);
-}
-/* Translucent bars where supported; solid otherwise and when the user asks
-   for less transparency. */
-@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .topbar { background: var(--topbar-glass); -webkit-backdrop-filter: saturate(160%) blur(16px); backdrop-filter: saturate(160%) blur(16px); }
-}
-@media (prefers-reduced-transparency: reduce) {
-  .topbar { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
 }
 .topbar .spacer { flex: 1; }
 .icon-btn { min-width: 34px; min-height: 34px; padding: 4px 8px; justify-content: center; background: none; font-size: 16px; line-height: 1; }
@@ -685,6 +674,9 @@ td.cve-cell { white-space: nowrap; }
 .group-head .muted { font-size: 13px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
 .card { display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; color: var(--text); min-height: 128px; transition: background-color .15s ease; }
+@media screen {
+  .grid > .card { content-visibility: auto; contain-intrinsic-block-size: auto 128px; }
+}
 .card:hover { background: var(--surface-raised); text-decoration: none; }
 .card-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 17px; }
 .card-title .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1338,4 +1330,31 @@ table.images td.meta { white-space: normal; min-width: 96px; }
   button:not(.copy-btn):not(.cves):not(.link):not(.disclosure):not(.expander):not(.sort):not(.sb-more):not(.xc-pop), .btn { min-height: 44px; }
   .toolbar > button, .toolbar > .btn, .toolbar-slot { flex: 1 1 auto; }
   .toolbar-slot > button { width: 100%; }
+}
+
+@media screen and (min-width: 900px) {
+  @supports (content-visibility: auto) and selector(&) {
+    table.artifacts {
+      --cols: var(--project-col,) var(--format-col,) minmax(8rem, 2fr) minmax(6rem, 1fr) 5.5rem 13rem 6rem 8rem 15rem;
+    }
+    table.artifacts.with-project { --project-col: minmax(7rem, 1fr); }
+    table.artifacts.with-format { --format-col: 6rem; }
+    table.pkg-table { --cols: minmax(12rem, 2fr) 6rem 5rem minmax(8rem, 1fr) 8rem 5.5rem 8rem 13rem; }
+    :is(table.artifacts, table.pkg-table):has(> tbody > tr:nth-child(32)) {
+      display: block;
+      min-width: min-content;
+      > thead, > tbody { display: block; }
+      > :is(thead, tbody) > tr {
+        display: grid;
+        grid-template-columns: var(--cols);
+        > :is(td, th) { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+        > td.meta .clip { max-width: 100%; }
+        > td .cves { flex-wrap: wrap; max-width: 100%; }
+        > td .badge { white-space: normal; }
+        > td.detail-cell { grid-column: 1 / -1; }
+        > td > button.expander { max-width: 100%; white-space: normal; text-align: left; }
+      }
+      > tbody > tr:not(.detail) { content-visibility: auto; contain-intrinsic-block-size: auto 70px; }
+    }
+  }
 }

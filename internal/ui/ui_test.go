@@ -1,6 +1,10 @@
 package ui
 
 import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -711,8 +715,8 @@ func TestStaticCaching(t *testing.T) {
 		t.Fatalf("index does not reference a versioned app.js:\n%s", index)
 	}
 	v := m[1]
-	if n := strings.Count(index, "?v="+v+`"`); n != 13 { // 3 icons, 2 font preloads, css, i18n.js, app.js, admin-auth.js, admin-access.js, admin-storage.js, admin-settings.js, upstream.js
-		t.Errorf("index has %d versioned refs, want 13", n)
+	if n := strings.Count(index, "?v="+v+`"`); n != 14 {
+		t.Errorf("index has %d versioned refs, want 14", n)
 	}
 	if i, a := strings.Index(index, "/ui/static/i18n.js?v="), strings.Index(index, "/ui/static/app.js?v="); i < 0 || i > a {
 		t.Error("i18n.js must be loaded before app.js")
@@ -720,8 +724,14 @@ func TestStaticCaching(t *testing.T) {
 	if regexp.MustCompile(`/ui/static/[^"?]*"`).MatchString(index) {
 		t.Errorf("index has an unversioned static ref:\n%s", index)
 	}
-	if strings.Contains(index, "<script>") || strings.Contains(index, "{{") {
-		t.Error("index has inline script or template leftovers")
+	scripts := regexp.MustCompile(`(?s)<script>(.*?)</script>`).FindAllStringSubmatch(index, -1)
+	if len(scripts) != 1 || strings.Contains(index, "{{") {
+		t.Fatal("expected only the session bootstrap")
+	}
+	sum := sha256.Sum256([]byte(scripts[0][1]))
+	want := "script-src 'self' 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "';"
+	if !strings.Contains(resp.Header.Get("Content-Security-Policy"), want) {
+		t.Error("script policy must allow only self and the exact session bootstrap")
 	}
 	if et := resp.Header.Get("ETag"); et == "" {
 		t.Error("index without ETag")
@@ -729,11 +739,19 @@ func TestStaticCaching(t *testing.T) {
 		t.Errorf("index revalidation: %d", r.StatusCode)
 	}
 
-	_, css := get("/ui/static/app.css?v=" + v)
-	for _, f := range []string{"spectral-sc-latin-600.woff2", "spectral-sc-cyrillic-600.woff2"} {
-		if !strings.Contains(css, "/ui/static/fonts/"+f+"?v="+v+`"`) || !strings.Contains(index, "/ui/static/fonts/"+f+"?v="+v+`"`) {
-			t.Errorf("%s: css and preload URLs differ (preload would be wasted)", f)
+	_, mainScript := get("/ui/static/app.js?v=" + v)
+	for _, name := range []string{"admin-auth.js", "upstream.js"} {
+		src, err := files.ReadFile("static/" + name)
+		if err != nil || !strings.Contains(index, `content="/ui/static/`+name+"?v="+v+`"`) || strings.Contains(mainScript, string(src)) {
+			t.Errorf("%s must be loaded on demand", name)
 		}
+	}
+	_, css := get("/ui/static/app.css?v=" + v)
+	if !strings.Contains(index, "<style>"+css+"</style>") || strings.Contains(index, "/ui/static/app.css") {
+		t.Error("initial styles must be embedded and versioned")
+	}
+	if !strings.Contains(css, "/ui/static/fonts/spectral-sc-cyrillic-600.woff2?v="+v+`"`) || strings.Contains(index, `as="font"`) {
+		t.Error("font must be versioned and loaded on demand")
 	}
 	for _, c := range []struct {
 		path, cc string
@@ -1406,7 +1424,7 @@ eq(nPlatforms(6), '6 platforms', 'en many');
 `)
 	src := string(b)
 	for _, want := range []string{
-		"repo ? tabImageRepo(pp, b, repo) : tabImages(pp, b)",            // the images tab has two levels
+		"repo ? tabImageRepo(pp, b, repo) : tabImages(pp, b, images)",    // the images tab has two levels
 		"countOf(p, 'repositories') ?? countOf(p, 'images')",             // the tab badge counts repositories
 		"'/repositories?' + qs",                                          // level 1: server-side search, sort, pages
 		"repository: repo,",                                              // level 2: exact repository filter
@@ -1473,5 +1491,90 @@ func TestCopyButtons(t *testing.T) {
 	b, _ := files.ReadFile("static/app.js")
 	if n := strings.Count(string(b), "copyText("); n != 2 { // the definition and copyButton
 		t.Errorf("copyText used outside copyButton: %d occurrences", n)
+	}
+}
+
+func TestCompressedStaticVariants(t *testing.T) {
+	m := New(nil)
+	for _, name := range []string{"index.html", "app.js", "app.css", "admin-access.js"} {
+		t.Run(name, func(t *testing.T) {
+			get := func(method, enc, etag, part string) *httptest.ResponseRecorder {
+				r := httptest.NewRequest(method, "/ui/static/"+name+"?v="+m.Version(), nil)
+				r.Header.Set("Accept-Encoding", enc)
+				if etag != "" {
+					r.Header.Set("If-None-Match", etag)
+				}
+				if part != "" {
+					r.Header.Set("Range", part)
+				}
+				w := httptest.NewRecorder()
+				if name == "index.html" {
+					m.serveIndex(w, r)
+				} else {
+					m.serveStatic(w, r)
+				}
+				return w
+			}
+			plain := get("GET", "br, gzip;q=0", "", "")
+			zipped := get("GET", "br, GZip; q=0.8", "", "")
+			if plain.Header().Get("Content-Encoding") != "" || zipped.Header().Get("Content-Encoding") != "gzip" || zipped.Body.Len() >= plain.Body.Len() {
+				t.Fatal("wrong representation")
+			}
+			cache, vary := cacheImmutable, "Accept-Encoding"
+			if name == "index.html" {
+				cache, vary = cacheRevalidate, "Cookie,Accept-Encoding"
+			}
+			for _, w := range []*httptest.ResponseRecorder{plain, zipped} {
+				if strings.Join(w.Header().Values("Vary"), ",") != vary || w.Header().Get("Cache-Control") != cache {
+					t.Fatal(w.Header())
+				}
+			}
+			reader, err := gzip.NewReader(bytes.NewReader(zipped.Body.Bytes()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			data, err := io.ReadAll(reader)
+			if err != nil || !bytes.Equal(plain.Body.Bytes(), data) {
+				t.Fatal("gzip mismatch", err)
+			}
+			tag := zipped.Header().Get("ETag")
+			if tag == plain.Header().Get("ETag") || get("GET", "gzip", tag, "").Code != 304 || get("GET", "identity", tag, "").Code != 200 {
+				t.Fatal("incorrect validator")
+			}
+			head := get("HEAD", "gzip", "", "")
+			if head.Body.Len() != 0 || head.Header().Get("Content-Length") != strconv.Itoa(zipped.Body.Len()) {
+				t.Fatal("incorrect HEAD")
+			}
+			part := get("GET", "gzip", "", "bytes=0-9")
+			if part.Code != 206 || part.Header().Get("Content-Encoding") != "" || !bytes.Equal(part.Body.Bytes(), data[:10]) {
+				t.Fatal("incorrect range")
+			}
+		})
+	}
+}
+
+func TestOverviewCookieHint(t *testing.T) {
+	m := New(nil)
+	for _, tc := range []struct {
+		token, authorization string
+		want                 bool
+	}{
+		{"", "", false},
+		{"invalid", "", false},
+		{auth.SessionPrefix + "example", "Basic abc", false},
+		{auth.SessionPrefix + "example", "", true},
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		if tc.token != "" {
+			r.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: tc.token})
+		}
+		r.Header.Set("Authorization", tc.authorization)
+		w := httptest.NewRecorder()
+		m.serveIndex(w, r)
+		h := w.Header()
+		if (h.Get("Server-Timing") == "session-cookie") != tc.want || (h.Get("Cache-Control") == "private, no-store") != tc.want || !strings.Contains(strings.Join(h.Values("Vary"), ","), "Cookie") {
+			t.Errorf("unexpected index headers for %v", tc)
+		}
 	}
 }

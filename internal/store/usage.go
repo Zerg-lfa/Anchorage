@@ -155,7 +155,11 @@ func (ps ProjectSet) in(d dialect, col string) (string, []any) {
 	if ps == nil {
 		return "1=1", nil
 	}
-	b, _ := json.Marshal([]int64(ps)) // non-nil: "[]" when empty
+	return idsIn(d, col, ps)
+}
+
+func idsIn(d dialect, col string, ids []int64) (string, []any) {
+	b, _ := json.Marshal(ids) // non-nil: "[]" when empty
 	return col + d.pick(" IN (SELECT value FROM json_each(?))",
 		" IN (SELECT CAST(value AS BIGINT) FROM jsonb_array_elements_text(CAST(? AS jsonb)))"), []any{string(b)}
 }

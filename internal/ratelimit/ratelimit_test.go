@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"anchorage/internal/auth"
 )
 
 func TestBucketRefill(t *testing.T) {
@@ -372,5 +374,26 @@ func TestProjectRateAndSetConfig(t *testing.T) {
 	l.SetConfig(Config{Disabled: true})
 	if c := get("/v2/small/app/tags/list"); c != 200 {
 		t.Fatalf("disabled limiter refused: %d", c)
+	}
+}
+
+func TestSessionDocumentBudget(t *testing.T) {
+	for _, path := range []string{"/", "/ui/"} {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("Sec-Fetch-Dest", "document")
+		r.Header.Set("Sec-Fetch-Mode", "navigate")
+		r.Header.Set("Sec-Fetch-Site", "none")
+		r.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: auth.SessionPrefix + "test"})
+		if Classify(r) != ClassNone {
+			t.Fatal("anonymous document should be public")
+		}
+		r = r.WithContext(auth.WithPrincipal(r.Context(), &auth.Principal{Kind: auth.KindUser, Session: 1}))
+		if Classify(r) != ClassAPI {
+			t.Fatal("personal document bypassed API budget")
+		}
+		r.Header.Set("Range", "bytes=0-1")
+		if Classify(r) != ClassNone {
+			t.Fatal("range cannot contain session data")
+		}
 	}
 }
