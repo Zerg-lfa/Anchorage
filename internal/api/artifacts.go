@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -325,29 +324,9 @@ func (m *Module) search(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Module) searchArtifacts(ctx context.Context, ids []int64, filter store.ArtifactFilter) ([]*artifactView, error) {
-	var arts []*store.Artifact
-	limit := filter.Limit
-	for _, id := range ids {
-		filter.ProjectID = id
-		batch, err := m.d.Store.ListArtifacts(ctx, filter)
-		if err != nil {
-			return nil, err
-		}
-		if len(batch) == 0 {
-			continue
-		}
-		arts = append(arts, batch...)
-		sort.SliceStable(arts, func(i, j int) bool {
-			if arts[i].Name != arts[j].Name {
-				return arts[i].Name < arts[j].Name
-			}
-			return arts[i].UpdatedAt.After(arts[j].UpdatedAt)
-		})
-		if len(arts) >= limit {
-			clear(arts[limit:])
-			arts = arts[:limit]
-			filter.MaxName = arts[limit-1].Name
-		}
+	arts, err := m.d.Store.SearchArtifacts(ctx, ids, filter)
+	if err != nil {
+		return nil, err
 	}
 	var dockerIDs []int64
 	for _, a := range arts {

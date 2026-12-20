@@ -47,8 +47,9 @@ type Config struct {
 		Path   string `yaml:"path"` // SQLite file path
 		// DSN is the PostgreSQL connection string, a URL
 		// (postgres://user:pass@host:5432/db?sslmode=require) or key=value.
-		DSN          string `yaml:"dsn"`
-		MaxOpenConns int    `yaml:"max_open_conns"`
+		DSN                    string `yaml:"dsn"`
+		CatalogRefreshInterval string `yaml:"catalog_refresh_interval"`
+		MaxOpenConns           int    `yaml:"max_open_conns"`
 	} `yaml:"database"`
 
 	Storage StorageConfig `yaml:"storage"`
@@ -252,6 +253,7 @@ type S3Config struct {
 
 func Default() *Config {
 	c := &Config{Listen: ":8080", ExternalURL: "http://localhost:8080"}
+	c.Database.CatalogRefreshInterval = "1m"
 	c.Database.Driver = DBSQLite
 	c.Database.Path = "data/anchorage.db"
 	c.Storage.Driver = "filesystem"
@@ -326,6 +328,9 @@ func (c *Config) Validate() error {
 	case CreationEveryone, CreationAdminOnly:
 	default:
 		return fmt.Errorf("projects.creation_restriction must be %q or %q", CreationEveryone, CreationAdminOnly)
+	}
+	if iv, err := time.ParseDuration(c.Database.CatalogRefreshInterval); err != nil || (iv != 0 && iv < 250*time.Millisecond) {
+		return fmt.Errorf("database.catalog_refresh_interval must be 0 or a duration of at least 250ms")
 	}
 	if c.Database.MaxOpenConns < 0 {
 		return fmt.Errorf("database.max_open_conns must not be negative")
@@ -504,6 +509,7 @@ func applyEnv(c *Config) {
 	str("DB_DRIVER", &c.Database.Driver)
 	str("DB_PATH", &c.Database.Path)
 	str("DB_DSN", &c.Database.DSN)
+	str("DB_CATALOG_REFRESH_INTERVAL", &c.Database.CatalogRefreshInterval)
 	str("STORAGE_DRIVER", &c.Storage.Driver)
 	str("STORAGE_FS_ROOT", &c.Storage.Filesystem.Root)
 	boolean("STORAGE_LOCK", &c.Storage.Lock)

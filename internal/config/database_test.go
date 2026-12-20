@@ -53,3 +53,14 @@ func TestDatabaseDriver(t *testing.T) {
 		t.Fatal("unknown driver accepted")
 	}
 }
+
+func TestCatalogRefreshInterval(t *testing.T) {
+	for _, v := range []string{"-1s", "1ms", "abc", "0", "250ms", "1m"} {
+		t.Setenv("ANCHORAGE_DB_CATALOG_REFRESH_INTERVAL", v)
+		c, err := Load("")
+		valid := v == "0" || v == "250ms" || v == "1m"
+		if (err == nil) != valid || valid && c.Database.CatalogRefreshInterval != v {
+			t.Fatalf("interval %q: %v", v, err)
+		}
+	}
+}

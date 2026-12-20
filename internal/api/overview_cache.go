@@ -21,7 +21,7 @@ const (
 )
 
 type overviewKey struct {
-	scans    [32]byte
+	global   bool
 	scope    [32]byte
 	revision uint64
 }
@@ -41,9 +41,11 @@ func scopeKey(ids []int64, revision uint64) overviewKey {
 }
 
 type versionSummary struct {
-	packages int64
-	versions int64
-	latest   []int64
+	revision   uint64
+	vulnerable int64
+	packages   int64
+	versions   int64
+	latest     []int64
 }
 
 type overviewEntry struct {
@@ -136,14 +138,28 @@ func (c *overviewCache) get(ctx context.Context, key overviewKey, load func() ([
 }
 
 func (m *Module) overviewVersions(ctx context.Context, ids []int64) ([]versionSummary, error) {
+	return m.scopedOverview(ctx, ids, false)
+}
+
+var errOverviewChanged = errors.New("catalog changed during summary")
+
+func (m *Module) scopedOverview(ctx context.Context, ids []int64, global bool) ([]versionSummary, error) {
 	s := m.d.Store
-	key := scopeKey(ids, s.PackageRevision())
-	scanned, err := s.OverviewScanCandidates(ctx, ids)
+	revision, err := s.CatalogRevision(ctx)
 	if err != nil {
 		return nil, err
 	}
-	key.scans = scopeKey(scanned, 0).scope
-	return m.overview.get(ctx, key, func() ([]versionSummary, error) {
+	key := scopeKey(ids, revision)
+	key.global = global
+	result, err := m.overview.get(ctx, key, func() ([]versionSummary, error) {
+		scanned, err := s.OverviewScanCandidates(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		var totals map[string]store.CatalogTotals
+		if global {
+			totals = s.MaterializedCatalog(ctx, ids, revision)
+		}
 		out := make([]versionSummary, len(store.Ecosystems))
 		for i, e := range store.Ecosystems {
 			filter := scanned
@@ -151,17 +167,43 @@ func (m *Module) overviewVersions(ctx context.Context, ids []int64) ([]versionSu
 				filter = nil
 			}
 			v := &out[i]
+			v.revision = revision
 			err := s.VisitFormatVersions(ctx, e.Format, ids, filter, v.collector(e.ID))
 			if err != nil {
 				return nil, err
 			}
-			if filter != nil {
+			if filter != nil && totals != nil {
+				counts := totals[e.Format]
+				v.versions, v.packages = counts.Versions, counts.Packages
+			} else if filter != nil {
 				v.versions, v.packages, err = s.CountFormatVersions(ctx, e.Format, ids)
 				if err != nil {
 					return nil, err
 				}
 			}
+			reports, err := s.LatestSuccessfulScanReports(ctx, v.latest)
+			if err != nil {
+				return nil, err
+			}
+			for _, report := range reports {
+				if hasFindings(report) {
+					v.vulnerable++
+				}
+			}
+		}
+		if totals != nil {
+			current, err := s.CatalogRevision(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if current != revision {
+				return nil, errOverviewChanged
+			}
 		}
 		return out, nil
 	})
+	if errors.Is(err, errOverviewChanged) {
+		return m.overviewVersions(ctx, ids)
+	}
+	return result, err
 }

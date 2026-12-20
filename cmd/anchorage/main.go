@@ -79,6 +79,28 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	// Background workers (scanner, periodic GC) use the database, so they
 	// must all have returned before st.Close runs.
 	var bg sync.WaitGroup
+	if iv, _ := time.ParseDuration(cfg.Database.CatalogRefreshInterval); cfg.Database.Driver == config.DBPostgres && iv > 0 {
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			timer := time.NewTimer(iv)
+			defer timer.Stop()
+			for {
+				select {
+				case <-scanCtx.Done():
+					return
+				case <-timer.C:
+					refreshCtx, cancel := context.WithTimeout(scanCtx, 30*time.Second)
+					err := st.RefreshCatalog(refreshCtx)
+					cancel()
+					if err != nil && scanCtx.Err() == nil {
+						log.Warn("catalog refresh failed", "err", err)
+					}
+					timer.Reset(iv)
+				}
+			}
+		}()
+	}
 	if cfg.Scanner.Enabled {
 		bg.Add(1)
 		go func() { defer bg.Done(); srv.Scanner.Start(scanCtx) }()

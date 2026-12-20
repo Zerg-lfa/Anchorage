@@ -675,7 +675,7 @@ td.cve-cell { white-space: nowrap; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
 .card { display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; color: var(--text); min-height: 128px; transition: background-color .15s ease; }
 @media screen {
-  .grid > .card { content-visibility: auto; contain-intrinsic-block-size: auto 128px; }
+  .grid > .card:nth-child(n+9) { content-visibility: auto; contain-intrinsic-block-size: auto 128px; }
 }
 .card:hover { background: var(--surface-raised); text-decoration: none; }
 .card-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 17px; }

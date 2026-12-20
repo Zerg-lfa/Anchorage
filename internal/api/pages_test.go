@@ -86,3 +86,49 @@ func TestSearchBatchedDockerTags(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchLimitUsesLatestUpdateWithinProject(t *testing.T) {
+	e, _ := ecoFixture(t)
+	a := e.addArtifact("shared", store.FormatPyPI, "same-name", "1", false)
+	b := e.addArtifact("shared", store.FormatPyPI, "same-name", "2", false)
+	for i, art := range []*store.Artifact{a, b} {
+		created := time.Date(2026, 1, i+1, 0, 0, 0, 0, time.UTC)
+		updated := time.Date(2026, 2, 2-i, 0, 0, 0, 0, time.UTC)
+		if _, err := e.d.Store.DB.ExecContext(t.Context(), "UPDATE artifacts SET created_at=?, updated_at=? WHERE id=?", created, updated, art.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var page struct{ Items []artifactView }
+	if code := e.do(alice, "GET", "/api/v1/search?q=same-name&limit=1", nil, &page); code != 200 || len(page.Items) != 1 || page.Items[0].ID != a.ID {
+		t.Fatalf("latest update lost: %d %+v", code, page.Items)
+	}
+}
+
+func TestCatalogSummaryPageScopeAndTotals(t *testing.T) {
+	e, _ := ecoFixture(t)
+	for _, project := range []string{"shared", "privpkg", "pubpkg"} {
+		for _, name := range []string{"left", "middle", "right"} {
+			e.addArtifact(project, store.FormatPyPI, name, "1.0", false)
+			e.addArtifact(project, store.FormatPyPI, name, "2.0rc1", false)
+		}
+	}
+	for _, who := range []cred{anon, alice, bob} {
+		for _, page := range []string{"1", "2", "3", "99"} {
+			read := func(suffix string) map[string]any {
+				t.Helper()
+				var result map[string]any
+				if status := e.do(who, "GET", "/api/v1/ecosystems/python/packages?sort=name&page_size=1&page="+page+suffix, nil, &result); status != 200 {
+					t.Fatal(status)
+				}
+				return result
+			}
+			full := read("")
+			for _, item := range full["items"].([]any) {
+				item.(map[string]any)["older"] = []any{}
+			}
+			if got := read("&summary=1"); !reflect.DeepEqual(got, full) {
+				t.Fatalf("scope %s page %s: got %+v, want %+v", who.user, page, got, full)
+			}
+		}
+	}
+}

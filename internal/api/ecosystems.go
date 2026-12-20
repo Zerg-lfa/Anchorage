@@ -335,10 +335,16 @@ func (m *Module) listEcosystems(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
-	scope := scopeKey(ids, m.d.Store.PackageRevision())
-	key := fmt.Sprintf("%x:%d", scope.scope, scope.revision)
+	revision, err := m.d.Store.CatalogRevision(ctx)
+	if err != nil {
+		m.internal(w, r, err)
+		return
+	}
+	scope := scopeKey(ids, revision)
+	global := principal(r).ReadsAll()
+	key := fmt.Sprintf("%x:%d:%t", scope.scope, scope.revision, global)
 	out, err := sharedRead(ctx, &m.overview.flight, key, func() ([]*ecosystemView, error) {
-		return m.loadEcosystems(ctx, ids)
+		return m.loadEcosystems(ctx, ids, global)
 	})
 	if err != nil {
 		m.internal(w, r, err)
@@ -347,8 +353,8 @@ func (m *Module) listEcosystems(w http.ResponseWriter, r *http.Request) {
 	app.WriteJSON(w, http.StatusOK, out)
 }
 
-func (m *Module) loadEcosystems(ctx context.Context, ids []int64) ([]*ecosystemView, error) {
-	summaries, err := m.overviewVersions(ctx, ids)
+func (m *Module) loadEcosystems(ctx context.Context, ids []int64, global bool) ([]*ecosystemView, error) {
+	summaries, err := m.scopedOverview(ctx, ids, global)
 	if err != nil {
 		return nil, err
 	}
@@ -357,15 +363,7 @@ func (m *Module) loadEcosystems(ctx context.Context, ids []int64) ([]*ecosystemV
 		latestIDs := summaries[i].latest
 		v := &ecosystemView{Ecosystem: e, Versions: summaries[i].versions, Packages: summaries[i].packages}
 		out = append(out, v)
-		ok, err := m.d.Store.LatestSuccessfulScanReports(ctx, latestIDs)
-		if err != nil {
-			return nil, err
-		}
-		for _, rep := range ok {
-			if hasFindings(rep) {
-				v.Vulnerable++
-			}
-		}
+		v.Vulnerable = summaries[i].vulnerable
 		if e.ID == store.EcosystemNode {
 			if v.Frameworks, err = m.frameworkCounts(ctx, latestIDs); err != nil {
 				return nil, err
@@ -497,10 +495,14 @@ func (m *Module) packageGroups(ctx context.Context, eco store.Ecosystem, ids []i
 		return groupPackages(eco.ID, arts), nil
 	}
 	if q != "" {
-		return m.packageSummaries(ctx, eco, ids, q)
+		return m.packageSummaries(ctx, eco, ids, q, 0, 0)
 	}
-	return m.catalog.get(ctx, eco.ID, scopeKey(ids, m.d.Store.PackageRevision()), m.d.Store.Dialect() == store.DriverSQLite, func() ([]*pkgGroup, error) {
-		return m.packageSummaries(ctx, eco, ids, "")
+	revision, err := m.d.Store.CatalogRevision(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return m.catalog.get(ctx, eco.ID, scopeKey(ids, revision), true, func() ([]*pkgGroup, error) {
+		return m.packageSummaries(ctx, eco, ids, "", 0, 0)
 	})
 }
 
@@ -540,11 +542,11 @@ func (c *catalogReads) get(ctx context.Context, ecosystem string, scope overview
 	})
 }
 
-func (m *Module) packageSummaries(ctx context.Context, eco store.Ecosystem, ids []int64, q string) ([]*pkgGroup, error) {
+func (m *Module) packageSummaries(ctx context.Context, eco store.Ecosystem, ids []int64, q string, limit, offset int) ([]*pkgGroup, error) {
 	byName := make(map[string]*pkgGroup)
 	comparisons := make(map[[2]string]int)
 	var groups []*pkgGroup
-	err := m.d.Store.VisitPackageVersions(ctx, eco.Format, ids, q, func(row store.Artifact) {
+	visit := func(row store.Artifact) {
 		a := &row
 		g := byName[a.Name]
 		if g == nil {
@@ -569,7 +571,14 @@ func (m *Module) packageSummaries(ctx context.Context, eco store.Ecosystem, ids 
 		if stableVersion(eco.ID, a.Version) {
 			g.summary.stable = &next
 		}
-	})
+	}
+	var err error
+	if limit > 0 {
+		err = m.d.Store.VisitCatalogPage(ctx, eco.Format, ids, limit, offset, visit)
+	} else {
+		err = m.d.Store.VisitPackageVersions(ctx, eco.Format, ids, q, visit)
+	}
+
 	for _, g := range groups {
 		if best := g.summary.stable; best != nil && best != g.arts[0] {
 			g.arts = append(g.arts, best)
@@ -800,7 +809,38 @@ func (m *Module) listEcosystemPackages(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
-	groups, err := m.packageGroups(ctx, eco, ids, q, r.URL.Query().Get("summary") == "1")
+	onlyVulnerable := r.URL.Query().Get("vulnerable") == "1" || r.URL.Query().Get("vulnerable") == "true"
+	summary := r.URL.Query().Get("summary") == "1"
+	if summary && sortBy == "name" && q == "" && !onlyVulnerable && eco.ID != store.EcosystemNode && r.URL.Query().Get("framework") == "" {
+		totals, err := m.scopedOverview(ctx, ids, principal(r).ReadsAll())
+		if err != nil {
+			m.internal(w, r, err)
+			return
+		}
+		for i, e := range store.Ecosystems {
+			if e.ID != eco.ID {
+				continue
+			}
+			v := totals[i]
+			groups, err := m.packageSummaries(ctx, eco, ids, "", size, (page-1)*size)
+			if err != nil {
+				m.internal(w, r, err)
+				return
+			}
+			revision, err := m.d.Store.CatalogRevision(ctx)
+			if err != nil {
+				m.internal(w, r, err)
+				return
+			}
+			if revision != v.revision {
+				break
+			}
+			sort.Slice(groups, func(i, j int) bool { return groups[i].name < groups[j].name })
+			m.writePackagePage(w, r, eco, readable, set, groups, page, size, int(v.packages), int(v.vulnerable), nil)
+			return
+		}
+	}
+	groups, err := m.packageGroups(ctx, eco, ids, q, summary)
 	if err != nil {
 		m.internal(w, r, err)
 		return
@@ -828,7 +868,7 @@ func (m *Module) listEcosystemPackages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vulnerableTotal := 0
-	onlyVulnerable := r.URL.Query().Get("vulnerable") == "1" || r.URL.Query().Get("vulnerable") == "true"
+
 	kept := groups[:0:0]
 	for _, g := range groups {
 		v := hasFindings(okReports[g.latestArt().ID])
@@ -896,6 +936,11 @@ func (m *Module) listEcosystemPackages(w http.ResponseWriter, r *http.Request) {
 		end = total
 	}
 	pageGroups := groups[start:end]
+	m.writePackagePage(w, r, eco, readable, set, pageGroups, page, size, total, vulnerableTotal, frameworkTotals)
+}
+
+func (m *Module) writePackagePage(w http.ResponseWriter, r *http.Request, eco store.Ecosystem, readable map[int64]*store.Project, set store.ProjectSet, pageGroups []*pkgGroup, page, size, total, vulnerableTotal int, frameworkTotals map[string]int64) {
+	ctx := r.Context()
 	names := make([]string, len(pageGroups))
 	for i, g := range pageGroups {
 		names[i] = g.name

@@ -1118,8 +1118,9 @@ async function loadProjectNav(ctx, deferCounts = false, preview, reuse) {
     if (!current()) return;
     renderVersion();
   }
+  const groups = api('GET', '/api/v1/groups');
   const projects = preview ? readPage('/api/v1/projects', preview, reuse) : api('GET', '/api/v1/projects');
-  const [pr, gr, er] = await Promise.allSettled([projects, api('GET', '/api/v1/groups'), ctx || deferCounts ? null : api('GET', '/api/v1/ecosystems')]);
+  const [pr, gr, er] = await Promise.allSettled([projects, groups, ctx || deferCounts ? null : api('GET', '/api/v1/ecosystems')]);
   if (!current()) return;
   if (!ctx && !deferCounts) state.ecosystems = er.status === 'fulfilled' && Array.isArray(er.value) ? er.value : null;
   if (pr.status === 'fulfilled') {
@@ -5319,6 +5320,7 @@ async function viewEcosystem(ctx, id) {
   let timer;
   q.addEventListener('input', () => { request++; clearTimeout(timer); timer = setTimeout(() => { page = 1; load(); }, 300); });
   sort.addEventListener('change', () => { page = 1; load(); });
+  const initialPage = load();
   drawStats(null, null);
   drawFw(null);
   ctx.render(pageHead({ title: known.title, crumbs, sub: t('Все пакеты экосистемы из доступных вам репозиториев: последняя версия, сканирование и где они используются.') }), canvas);
@@ -5327,7 +5329,7 @@ async function viewEcosystem(ctx, id) {
     drawStats(lastPage?.res || null, lastPage?.items || null);
     drawFw(lastPage?.res);
   });
-  await load();
+  await initialPage;
 }
 
 async function viewPackage(ctx, id, name) {
@@ -5509,12 +5511,13 @@ async function viewSearch(ctx) {
         : stateBox({ title: t('Ничего не найдено'), text: t('Попробуйте другое имя или формат.') }));
     } catch (e) { if (ctx.alive() && current === request) clear(results).append(errorState(e, run)); }
   }
+  const initialSearch = run();
   ctx.render(pageHead({ title: t('Поиск артефактов'), sub: t('По всем проектам, к которым у вас есть доступ.') }),
     h('form', { class: 'toolbar', onsubmit: (ev) => { ev.preventDefault(); run(); } },
       q, fmt, h('button', { class: 'primary', type: 'submit' }, t('Найти'))),
     results);
   q.focus();
-  await run();
+  await initialSearch;
 }
 
 // ---------- admin ----------
@@ -6536,4 +6539,15 @@ async function boot(scriptsReady) {
   }
 }
 
-boot(new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true })));
+boot(new Promise(resolve => document.addEventListener('DOMContentLoaded', () => {
+  if (document.hidden || !document.querySelector('.early-overview') ||
+      performance.getEntriesByName('first-contentful-paint').length) {
+    resolve();
+    return;
+  }
+  const fallback = setTimeout(resolve, 50);
+  requestAnimationFrame(() => {
+    clearTimeout(fallback);
+    setTimeout(resolve, 0);
+  });
+}, { once: true })));

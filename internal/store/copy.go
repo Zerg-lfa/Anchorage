@@ -170,7 +170,7 @@ func (s *Store) tables(ctx context.Context) ([]string, error) {
 		if err := rows.Scan(&t); err != nil {
 			return nil, err
 		}
-		if t != "schema_migrations" {
+		if t != "schema_migrations" && t != "catalog_revision" {
 			out = append(out, t)
 		}
 	}

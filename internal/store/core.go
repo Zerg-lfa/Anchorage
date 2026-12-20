@@ -779,7 +779,6 @@ func (s *Store) FindArtifact(ctx context.Context, projectID int64, format, name,
 
 // ArtifactFilter: zero values mean "any".
 type ArtifactFilter struct {
-	MaxName   string
 	ProjectID int64
 	Format    string
 	Formats   []string // any of these formats (combined with Format if both set)
@@ -823,10 +822,6 @@ func (s *Store) artifactWhere(f ArtifactFilter) (string, []any) {
 		q += ` AND name LIKE ? ESCAPE '\'`
 		args = append(args, "%"+LikeEscape(f.Query)+"%")
 	}
-	if f.MaxName != "" && s.dialect != dialectPostgres {
-		q += " AND name <= ?"
-		args = append(args, f.MaxName)
-	}
 	if f.Tag != "" {
 		q += ` AND EXISTS (SELECT 1 FROM docker_tags dt WHERE dt.artifact_id = artifacts.id AND dt.tag LIKE ? ESCAPE '\')`
 		args = append(args, "%"+LikeEscape(f.Tag)+"%")
@@ -858,6 +853,10 @@ func (s *Store) ListArtifacts(ctx context.Context, f ArtifactFilter) ([]*Artifac
 		q += ` LIMIT ? OFFSET ?`
 		args = append(args, f.Limit, f.Offset)
 	}
+	return s.queryArtifacts(ctx, q, args...)
+}
+
+func (s *Store) queryArtifacts(ctx context.Context, q string, args ...any) ([]*Artifact, error) {
 	rows, err := s.DB.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
