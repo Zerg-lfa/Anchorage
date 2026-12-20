@@ -1,5 +1,7 @@
 name: Docker image check
 on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
@@ -29,7 +31,11 @@ jobs:
         run: |
           set -euo pipefail
           image="anchorage-check:$ARCH-$GITHUB_RUN_ID"
-          docker buildx build --platform "linux/$ARCH" --load --build-arg "VERSION=${VERSION:-$GITHUB_SHA}" -t "$image" .
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+            VERSION="$GITHUB_REF_NAME"
+          fi
+          docker buildx build --platform "linux/$ARCH" --load --provenance=false --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" --build-arg "VERSION=${VERSION:-$GITHUB_SHA}" -t "$image" .
           test "$(docker image inspect -f '{{.Architecture}}' "$image")" = "$ARCH"
           cid=$(docker run --platform "linux/$ARCH" --network none -d "$image")
           trap 'docker rm -fv "$cid" >/dev/null' EXIT
@@ -40,3 +46,48 @@ jobs:
             sleep 1
           done
           exit 1
+      - name: Save tested image
+        if: github.event_name == 'push' && github.repository == 'Zerg-lfa/Anchorage'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: docker save "anchorage-check:$ARCH-$GITHUB_RUN_ID" -o "$RUNNER_TEMP/$ARCH.tar"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.repository == 'Zerg-lfa/Anchorage'
+        with:
+          name: image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: image
+    if: github.event_name == 'push' && github.repository == 'Zerg-lfa/Anchorage'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+      - name: Publish verified architectures to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          target="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          for arch in amd64 arm64; do
+            docker load -i "$arch.tar"
+            image="anchorage-check:$arch-$GITHUB_RUN_ID"
+            test "$(docker inspect -f '{{.Architecture}}' "$image")" = "$arch"
+            test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image")" = "$GITHUB_REF_NAME"
+            docker tag "$image" "$target-$arch"
+            docker push "$target-$arch"
+          done
+          docker buildx imagetools create -t "$target" "$target-amd64" "$target-arm64"
+          docker buildx imagetools inspect "$target" --raw | jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | sort == ["amd64","arm64"]'
+          docker buildx imagetools inspect "$target" >> "$GITHUB_STEP_SUMMARY"
