@@ -26,7 +26,7 @@ func TestOverviewCacheVisibilityAndWrites(t *testing.T) {
 	if _, err := s.DB.ExecContext(ctx, "DELETE FROM artifacts WHERE id=?", a.ID); err != nil {
 		t.Fatal(err)
 	}
-	check(alice, 5)
+	check(alice, 4)
 	check(bob, 3)
 	check(anon, 0)
 	b := e.addArtifact("privpkg", store.FormatComposer, "acme/new", "2.0.0", false)

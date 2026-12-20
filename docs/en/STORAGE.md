@@ -262,6 +262,8 @@ How `<name>`, `<version>` and `<filename>` are formed in `packages/...`:
 | `go` | module path with case-escaping: each uppercase letter → `!` + lowercase (`github.com/Azure/x` → `github.com/!azure/x`) | version with the same case-escaping (`v1.0.0-RC1` → `v1.0.0-!r!c1`) | two files: `<version>.zip` and `<version>.mod` (the file name uses the original version without escaping) |
 | `npm` | package name as is; a scoped package is two segments (`@scope/name`) | version as published | `<name>-<version>.tgz` — without the scope |
 
+New npm uploads use a unique object name `<id>.tgz`. The database and download URL retain the original filename. Existing object keys remain valid.
+
 Composer versions cached by the proxy that contain `/` (`dev-feature/x`) are encoded in the key and
 the file name (`dev-feature%2Fx`).
 
@@ -276,7 +278,7 @@ packages/composer/team-a/acme/logger/1.4.0/logger-1.4.0.zip
 packages/go/team-a/example.com/mod/v1.2.0/v1.2.0.zip
 packages/go/team-a/example.com/mod/v1.2.0/v1.2.0.mod
 packages/go/team-a/github.com/!azure/sdk/v0.1.0-!r!c1/v0.1.0-RC1.zip
-packages/npm/team-a/left-pad/1.3.0/left-pad-1.3.0.tgz
+packages/npm/team-a/left-pad/1.3.0/ABQ7GIL4KSCOSX26L6XK5JWS7M.tgz
 packages/npm/team-a/@acme/ui/2.0.1/ui-2.0.1.tgz
 proxy/npm/team-a/packuments/@acme_2fui.json
 ```
@@ -543,6 +545,22 @@ The schema is the same: migrations are registered by version and produce an equi
 on PostgreSQL (triggers in PL/pgSQL, case-insensitive name uniqueness via `lower()` indexes,
 text columns with byte-wise `COLLATE "C"` ordering like SQLite). Migrations run on start, also
 when several instances start at once.
+
+### Search index when upgrading from 0.9.0
+
+Migration 104 creates the `artifacts_search_name` index. Building it at startup can delay writes on large tables. PostgreSQL operators can prepare the index before upgrading by running the following statement outside a transaction in the Anchorage schema.
+
+```sql
+CREATE INDEX CONCURRENTLY artifacts_search_name ON artifacts(name COLLATE "C");
+```
+
+Check the index definition and validity in PostgreSQL before startup. The migration skips an existing index with the same name. For SQLite, schedule a maintenance window. The index can remain in place when rolling back to 0.9.0.
+
+### Catalog consistency across replicas
+
+Migration 701 adds the `catalog_revision` table and triggers on `artifacts` and `scan_reports`. They update the catalog version in the same transaction as the data. PostgreSQL distributes updates across 64 counter rows. SQLite uses one row. Each replica checks the version and the set of readable projects on read. Catalogs ordered by name can reuse overview totals. This feature requires no Redis instance.
+
+If migration and application roles differ, verify that the application can read and update `catalog_revision`. Allow time to acquire locks when creating the triggers. The table and triggers can remain in place on rollback to 0.9.0, including their write overhead. Use the same binary version for both ends of a database transfer. The destination initializes its own internal counters. After loading data with triggers disabled, restart replicas before serving traffic.
 
 ### Connecting PostgreSQL
 

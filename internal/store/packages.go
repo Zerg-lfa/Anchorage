@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
 
@@ -82,7 +83,6 @@ func (s *Store) ListFormatArtifacts(ctx context.Context, format string, projectI
 }
 
 func (s *Store) VisitPackageVersions(ctx context.Context, format string, projectIDs []int64, query string, visit func(Artifact)) error {
-	v := Artifact{Format: format}
 	for len(projectIDs) > 0 {
 		n := min(len(projectIDs), 500)
 		q := `SELECT id,project_id,name,version,size,created_at,updated_at FROM artifacts WHERE format=? AND project_id IN (` + scanPlaceholders(n) + `)`
@@ -100,18 +100,23 @@ func (s *Store) VisitPackageVersions(ctx context.Context, format string, project
 		if err != nil {
 			return err
 		}
-		for rows.Next() {
-			if err := rows.Scan(&v.ID, &v.ProjectID, &v.Name, &v.Version, &v.Size, &v.CreatedAt, &v.UpdatedAt); err != nil {
-				rows.Close()
-				return err
-			}
-			visit(v)
-		}
-		if err := rows.Err(); err != nil {
+		if err := visitPackageRows(rows, format, visit); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func visitPackageRows(rows *sql.Rows, format string, visit func(Artifact)) error {
+	defer rows.Close()
+	v := Artifact{Format: format}
+	for rows.Next() {
+		if err := rows.Scan(&v.ID, &v.ProjectID, &v.Name, &v.Version, &v.Size, &v.CreatedAt, &v.UpdatedAt); err != nil {
+			return err
+		}
+		visit(v)
+	}
+	return rows.Err()
 }
 
 type PackageVersion struct {

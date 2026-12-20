@@ -39,6 +39,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"anchorage/docs"
@@ -103,9 +104,10 @@ func acceptsGzip(headers []string) bool {
 
 // bundle is the static content prepared once at startup.
 type bundle struct {
-	version string            // content hash of all embedded static files
-	index   []byte            // index.html with versioned asset URLs
-	assets  map[string]*asset // path below /ui/static/ -> file
+	sessionHead, loading, tail []byte
+	version                    string            // content hash of all embedded static files
+	index                      []byte            // index.html with versioned asset URLs
+	assets                     map[string]*asset // path below /ui/static/ -> file
 }
 
 // staticRefRe matches a same-origin static reference in index.html (href /
@@ -191,6 +193,9 @@ func newBundle(fsys fs.FS) (*bundle, error) {
 	if bu.index == nil {
 		return nil, fs.ErrNotExist
 	}
+	head, rest, _ := bytes.Cut(bu.index, []byte(`<main id="app" tabindex="-1">`))
+	bu.loading, bu.tail, _ = bytes.Cut(rest, []byte("</main>"))
+	bu.sessionHead = bytes.Replace(head, []byte("<html "), []byte("<html data-bootstrap "), 1)
 	return bu, nil
 }
 
@@ -326,21 +331,35 @@ func (m *Module) WithBootstrap(load func(*http.Request) (*api.Bootstrap, error))
 	return m
 }
 
+var indexWriters = sync.Pool{New: func() any {
+	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return w
+}}
+
 func (m *Module) streamIndex(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Add("Vary", "Accept-Encoding")
+	for _, script := range []string{"i18n.js", "app.js"} {
+		h.Add("Link", "</ui/static/"+script+"?v="+m.b.version+">; rel=preload; as=script")
+	}
 	var out io.Writer = w
 	var gz *gzip.Writer
 	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
 		h.Set("Content-Encoding", "gzip")
-		gz, _ = gzip.NewWriterLevel(w, gzip.BestSpeed)
-		defer gz.Close()
+		if err := http.NewResponseController(w).Flush(); err != nil && r.Context().Err() != nil {
+			return
+		}
+		gz = indexWriters.Get().(*gzip.Writer)
+		gz.Reset(w)
+		defer func() {
+			gz.Close()
+			gz.Reset(io.Discard)
+			indexWriters.Put(gz)
+		}()
 		out = gz
 	}
-	head, rest, _ := bytes.Cut(m.b.index, []byte(`<main id="app" tabindex="-1">`))
-	loading, tail, _ := bytes.Cut(rest, []byte("</main>"))
-	if _, err := out.Write(bytes.Replace(head, []byte("<html "), []byte("<html data-bootstrap "), 1)); err != nil {
+	if _, err := out.Write(m.b.sessionHead); err != nil {
 		return
 	}
 	if gz != nil && gz.Flush() != nil {
@@ -351,7 +370,7 @@ func (m *Module) streamIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	io.WriteString(out, `<main id="app" tabindex="-1">`)
 	var payload []byte
-	content := loading
+	content := m.b.loading
 	if data, err := m.bootstrap(r); err == nil {
 		if encoded, err := json.Marshal(data); err == nil {
 			payload = encoded
@@ -363,9 +382,17 @@ func (m *Module) streamIndex(w http.ResponseWriter, r *http.Request) {
 	out.Write(content)
 	io.WriteString(out, "</main>")
 	if payload != nil {
+		if len(payload) >= 64<<10 {
+			if gz != nil && gz.Flush() != nil {
+				return
+			}
+			if err := http.NewResponseController(w).Flush(); err != nil && r.Context().Err() != nil {
+				return
+			}
+		}
 		io.WriteString(out, `<script type="application/json" id="session-data">`)
 		out.Write(payload)
 		io.WriteString(out, "</script>")
 	}
-	out.Write(tail)
+	out.Write(m.b.tail)
 }

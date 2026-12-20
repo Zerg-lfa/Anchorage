@@ -838,11 +838,15 @@ func (m *Module) publish(w http.ResponseWriter, r *http.Request, p *store.Projec
 			return
 		}
 	}
-	if cur, err := d.Store.NpmDistTags(ctx, p.ID, name); err == nil && cur["latest"] == "" {
-		_ = d.Store.SetNpmDistTag(ctx, p.ID, name, "latest", version)
+	if tags["latest"] == "" {
+		if cur, err := d.Store.NpmDistTags(ctx, p.ID, name); err == nil && cur["latest"] == "" {
+			_ = d.Store.SetNpmDistTag(ctx, p.ID, name, "latest", version)
+		}
 	}
-	if err := d.Store.SetPackageFrameworks(ctx, a.ID, md.Frameworks); err != nil && d.Log != nil {
-		d.Log.Warn("npm: store frameworks", "package", name, "err", err)
+	if len(md.Frameworks) > 0 {
+		if err := d.Store.SetPackageFrameworks(ctx, a.ID, md.Frameworks); err != nil && d.Log != nil {
+			d.Log.Warn("npm: store frameworks", "package", name, "err", err)
+		}
 	}
 	app.WriteJSON(w, http.StatusCreated, map[string]any{"ok": true, "id": name, "success": true})
 }

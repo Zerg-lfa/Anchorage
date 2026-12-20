@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -378,7 +379,11 @@ func publishLocked(ctx context.Context, d *app.Deps, pub Publication, kn, kv str
 		}
 	}
 	for _, f := range pub.Files {
-		key := BlobKey(pub.Format, p.Name, kn, kv, f.Name)
+		filename := f.Name
+		if pub.Format == store.FormatNpm && pub.Immutable {
+			filename = rand.Text() + ".tgz"
+		}
+		key := BlobKey(pub.Format, p.Name, kn, kv, filename)
 		rd, err := f.Spool.Reader()
 		if err != nil {
 			cleanup()

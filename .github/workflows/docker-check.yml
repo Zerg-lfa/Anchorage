@@ -1,0 +1,42 @@
+name: Docker image check
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke test
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          image="anchorage-check:$ARCH-$GITHUB_RUN_ID"
+          docker buildx build --platform "linux/$ARCH" --load --build-arg "VERSION=${VERSION:-$GITHUB_SHA}" -t "$image" .
+          test "$(docker image inspect -f '{{.Architecture}}' "$image")" = "$ARCH"
+          cid=$(docker run --platform "linux/$ARCH" --network none -d "$image")
+          trap 'docker rm -fv "$cid" >/dev/null' EXIT
+          test "$(docker exec "$cid" id -u)" = 10001
+          docker exec "$cid" trivy --version
+          for i in {1..30}; do
+            if docker exec "$cid" wget -qO- http://127.0.0.1:8080/healthz; then exit 0; fi
+            sleep 1
+          done
+          exit 1

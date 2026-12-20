@@ -1,7 +1,12 @@
 package ui
 
 import (
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -45,6 +50,44 @@ func TestOverviewImageCounts(t *testing.T) {
 	for n, want := range map[int64]string{1: "1 образ", 4: "4 образа", 11: "11 образов", 12: "12 образов", 21: "21 образ", 115: "115 образов"} {
 		if got := imageCount(n, false); got != want {
 			t.Errorf("%d: %s", n, got)
+		}
+	}
+}
+
+func TestOverviewStreamIsolation(t *testing.T) {
+	m := New(nil)
+	for _, name := range []string{"first-project", "second-project"} {
+		data := &api.Bootstrap{Me: map[string]any{"session": true, "name": name, "padding": strings.Repeat("x", 70000)}}
+		m.bootstrap = func(*http.Request) (*api.Bootstrap, error) { return data, nil }
+		req := httptest.NewRequest("GET", "/ui/", nil)
+		plain := httptest.NewRecorder()
+		m.streamIndex(plain, req)
+		req.Header.Set("Accept-Encoding", "gzip")
+		zip := httptest.NewRecorder()
+		m.streamIndex(zip, req)
+		links := zip.Result().Header.Values("Link")
+		if len(links) != 2 || !zip.Flushed {
+			t.Fatalf("missing preload headers: %v", links)
+		}
+		for i, script := range []string{"i18n.js", "app.js"} {
+			url := "/ui/static/" + script + "?v=" + m.b.version
+			if links[i] != "<"+url+">; rel=preload; as=script" || !bytes.Contains(m.b.sessionHead, []byte(url)) {
+				t.Fatalf("invalid preload for %s", url)
+			}
+		}
+		reader, err := gzip.NewReader(zip.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(body, plain.Body.Bytes()) || !bytes.Contains(body, []byte(name)) || bytes.Count(body, []byte("session-data\">")) != 1 {
+			t.Fatal("wrong session payload")
 		}
 	}
 }

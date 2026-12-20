@@ -449,6 +449,41 @@ func (s *Store) listDockerUploads(ctx context.Context, q string, args ...any) ([
 
 // ---------- quota accounting ----------
 
+func (s *Store) postgresDockerUsage(ctx context.Context, projectID int64, uploadsSince time.Time, excludeUpload string, includeOther bool) (int64, error) {
+	const query = `WITH manifests AS (
+	  SELECT digest, metadata::jsonb AS doc FROM artifacts WHERE project_id=$1 AND format=$2
+	), layers AS (
+	  SELECT layer ->> 'digest' AS digest, layer ->> 'size' AS declared_size
+	  FROM manifests
+	  CROSS JOIN LATERAL jsonb_array_elements(
+	    CASE WHEN jsonb_typeof(doc -> 'layers')='array' THEN doc -> 'layers' END
+	  ) AS items(layer)
+	  WHERE layer -> 'urls' IS NULL
+	), linked AS (
+	  SELECT digest, MAX(size) AS size FROM docker_blob_links
+	  WHERE digest = ANY(ARRAY(SELECT DISTINCT digest FROM layers WHERE digest IS NOT NULL))
+	  GROUP BY digest
+	), refs(digest, size) AS (
+	  SELECT digest, size FROM docker_blob_links WHERE project_id=$1
+	  UNION ALL
+	  SELECT digest, COALESCE((doc ->> 'manifest_size')::bigint, 0) FROM manifests
+	  UNION ALL
+	  SELECT digest, COALESCE(linked.size, layers.declared_size::bigint, 0)
+	  FROM layers LEFT JOIN linked USING (digest)
+	)
+	SELECT COALESCE(SUM(sz), 0)::bigint,
+	  (SELECT COALESCE(SUM(size), 0) FROM docker_uploads WHERE project_id=$1 AND updated_unix>=$3 AND uuid<>$4),
+	  CASE WHEN $5::bigint <> 0 THEN (SELECT COALESCE(SUM(size), 0) FROM artifacts WHERE project_id=$1 AND format<>$2) ELSE 0 END
+	FROM (
+	  SELECT MAX(size) AS sz FROM refs WHERE digest IS NOT NULL GROUP BY digest
+	) m`
+	var blobs, uploads, other int64
+	if err := s.DB.QueryRowContext(ctx, query, projectID, FormatDocker, uploadsSince.Unix(), excludeUpload, includeOther).Scan(&blobs, &uploads, &other); err != nil {
+		return 0, err
+	}
+	return blobs + uploads + other, nil
+}
+
 // DockerProjectUsage returns the number of bytes the project's docker
 // repositories consume or are about to consume:
 //
@@ -468,6 +503,9 @@ func (s *Store) listDockerUploads(ctx context.Context, q string, args ...any) ([
 // A digest is counted once per project no matter how many repositories link
 // it or how many manifests reference it.
 func (s *Store) DockerProjectUsage(ctx context.Context, projectID int64, uploadsSince time.Time, excludeUpload string) (int64, error) {
+	if s.dialect == dialectPostgres {
+		return s.postgresDockerUsage(ctx, projectID, uploadsSince, excludeUpload, false)
+	}
 	var blobs, uploads int64
 	q := `WITH refs(digest, size) AS (
 		  SELECT digest, size FROM docker_blob_links WHERE project_id=?1
@@ -482,21 +520,6 @@ func (s *Store) DockerProjectUsage(ctx context.Context, projectID int64, uploads
 		    WHERE a.project_id=?1 AND a.format=?2 AND json_type(l.value,'$.urls') IS NULL
 		)
 		SELECT COALESCE(SUM(sz), 0) FROM (SELECT MAX(size) AS sz FROM refs WHERE digest IS NOT NULL GROUP BY digest)`
-	if s.dialect == dialectPostgres {
-		q = `WITH refs(digest, size) AS (
-		  SELECT digest, size FROM docker_blob_links WHERE project_id=$1
-		  UNION ALL
-		  SELECT digest, COALESCE(CAST(metadata::jsonb ->> 'manifest_size' AS BIGINT), 0)
-		    FROM artifacts WHERE project_id=$1 AND format=$2
-		  UNION ALL
-		  SELECT l ->> 'digest',
-		         COALESCE((SELECT MAX(b.size) FROM docker_blob_links b WHERE b.digest = l ->> 'digest'),
-		                  CAST(l ->> 'size' AS BIGINT), 0)
-		    FROM artifacts a, anchorage_json_array(a.metadata, 'layers') l
-		    WHERE a.project_id=$1 AND a.format=$2 AND l -> 'urls' IS NULL
-		)
-		SELECT CAST(COALESCE(SUM(sz), 0) AS BIGINT) FROM (SELECT MAX(size) AS sz FROM refs WHERE digest IS NOT NULL GROUP BY digest) m`
-	}
 	err := s.DB.QueryRowContext(ctx, q, projectID, FormatDocker).Scan(&blobs)
 	if err != nil {
 		return 0, err
@@ -514,6 +537,9 @@ func (s *Store) DockerProjectUsage(ctx context.Context, projectID int64, uploads
 // does not sum docker artifact sizes (which double-count shared layers and
 // miss blobs without a manifest).
 func (s *Store) ProjectQuotaUsage(ctx context.Context, projectID int64, uploadsSince time.Time, excludeUpload string) (int64, error) {
+	if s.dialect == dialectPostgres {
+		return s.postgresDockerUsage(ctx, projectID, uploadsSince, excludeUpload, true)
+	}
 	var other int64
 	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(size), 0) FROM artifacts WHERE project_id=? AND format<>?`,
 		projectID, FormatDocker).Scan(&other); err != nil {
@@ -702,6 +728,10 @@ func dockerTopLevelSQL(d dialect, projectID int64) (string, []any) {
 		scope = ` AND p.project_id = ?`
 		args = append(args, projectID)
 	}
+	return dockerTopLevelScopedSQL(d, scope), args
+}
+
+func dockerTopLevelScopedSQL(d dialect, scope string) string {
 	kids := d.pick(`SELECT p.project_id, p.name, json_extract(pm.value, '$.digest')
 	    FROM artifacts p, json_each(p.metadata, '$.manifests') pm
 	   WHERE p.format = 'docker'`+scope+` AND json_extract(pm.value, '$.digest') IS NOT NULL`,
@@ -709,7 +739,7 @@ func dockerTopLevelSQL(d dialect, projectID int64) (string, []any) {
 	    FROM artifacts p, anchorage_json_array(p.metadata, 'manifests') pm
 	   WHERE p.format = 'docker'`+scope+` AND pm ->> 'digest' IS NOT NULL`)
 	return `(format <> 'docker' OR (` + dockerStandaloneSQL(d) + `
-	  AND (project_id, name, digest) NOT IN (` + kids + `)))`, args
+	  AND (project_id, name, digest) NOT IN (` + kids + `)))`
 }
 
 // FindDockerManifests returns the manifests of a repository with the given

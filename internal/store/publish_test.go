@@ -78,3 +78,40 @@ func TestPublishArtifactExtendDeleted(t *testing.T) {
 		t.Fatalf("deleted version resurrected: %v", err)
 	}
 }
+
+func TestPublishNpmTarballSize(t *testing.T) {
+	ctx := t.Context()
+	s, err := openTestStore(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p := &Project{Name: "tarballs"}
+	if err := s.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	a := &Artifact{ProjectID: p.ID, Format: FormatNpm, Name: "test", Version: "1.0.0", Size: 999}
+	before, err := s.CatalogRevision(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &ArtifactFile{Filename: "test.tgz", BlobKey: "b", SHA256: "h", Size: 123}
+	if err := s.PublishArtifact(ctx, a, []*ArtifactFile{f}); err != nil {
+		t.Fatal(err)
+	}
+	if a.ID == 0 || f.ID == 0 || f.ArtifactID != a.ID || f.CreatedAt != a.CreatedAt || string(a.Metadata) != "{}" {
+		t.Fatalf("unexpected artifact %+v or file %+v", a, f)
+	}
+	duplicate := &Artifact{ProjectID: p.ID, Format: a.Format, Name: a.Name, Version: a.Version}
+	other := &ArtifactFile{Filename: f.Filename, Size: 456}
+	if err := s.PublishArtifact(ctx, duplicate, []*ArtifactFile{other}); !errors.Is(err, ErrConflict) || duplicate.ID != 0 || other.ID != 0 {
+		t.Fatalf("duplicate publication: %v, %+v, %+v", err, duplicate, other)
+	}
+	row, err := s.FindArtifact(ctx, p.ID, a.Format, a.Name, a.Version)
+	if err != nil || row.Size != 123 || a.Size != 123 {
+		t.Fatalf("size=%d row=%v err=%v", a.Size, row, err)
+	}
+	if rev, err := s.CatalogRevision(ctx); err != nil || rev != before+1 {
+		t.Fatalf("unexpected revision %d after %d: %v", rev, before, err)
+	}
+}
