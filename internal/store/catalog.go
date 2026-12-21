@@ -51,7 +51,7 @@ func (s *Store) VisitCatalogPage(ctx context.Context, format string, ids []int64
 	args := append([]any{format}, params...)
 	args = append(args, args...)
 	args = append(args, limit, offset)
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,project_id,name,version,size,created_at,updated_at FROM artifacts WHERE `+where+
+	rows, err := s.projectReader().QueryContext(ctx, `SELECT id,project_id,name,version,size,created_at,updated_at FROM artifacts WHERE `+where+
 		` AND name IN (SELECT DISTINCT name FROM artifacts WHERE `+where+` ORDER BY name LIMIT ? OFFSET ?)`, args...)
 	if err != nil {
 		return err

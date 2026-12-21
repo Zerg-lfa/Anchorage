@@ -8,7 +8,7 @@ A unified artifact registry for **Docker/OCI images** and **PHP (Composer)**, **
 **Python (PyPI)**, **Node.js (npm, Vue included)** packages and **Terraform (modules)** — metadata in SQLite or
 PostgreSQL, content on the filesystem, **S3** (AWS, MinIO, any S3-compatible store), SMB or NFS.
 
-Current version — **v0.11.0**. What's new — [CHANGELOG.md](CHANGELOG.md); overview for managers and engineers —
+Current version — **v0.12.0**. What's new — [CHANGELOG.md](CHANGELOG.md); overview for managers and engineers —
 [docs/en/ABOUT.md](docs/en/ABOUT.md).
 
 Official image on Docker Hub: [`azayanchkovskiy/anchorage`](https://hub.docker.com/r/azayanchkovskiy/anchorage)

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -88,6 +89,26 @@ func TestOverviewStreamIsolation(t *testing.T) {
 		}
 		if !bytes.Equal(body, plain.Body.Bytes()) || !bytes.Contains(body, []byte(name)) || bytes.Count(body, []byte("session-data\">")) != 1 {
 			t.Fatal("wrong session payload")
+		}
+	}
+}
+
+func TestOverviewPreviewLimit(t *testing.T) {
+	var data api.Bootstrap
+	projects := make([]string, 60)
+	for i := range projects {
+		projects[i] = fmt.Sprintf(`{"name":"p%02d","group_id":%d,"group_name":"g%d"}`, i, i/30+1, i/30)
+	}
+	if err := json.Unmarshal([]byte(`{"me":{"session":true},"projects":[`+strings.Join(projects, ",")+`]}`), &data); err != nil {
+		t.Fatal(err)
+	}
+	html := string(renderOverview(&data))
+	if strings.Count(html, `class="stats"`) != 48 || strings.Count(html, "data-summary") != 12 {
+		t.Fatal("unexpected preview size")
+	}
+	for i := range projects {
+		if strings.Count(html, fmt.Sprintf(`href="#/projects/p%02d"`, i)) != 1 {
+			t.Fatalf("project %d missing or duplicated", i)
 		}
 	}
 }

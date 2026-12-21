@@ -27,6 +27,13 @@ try {
     const changedDuringNavigation = epoch && Number(epoch.split('.')[0]) >= Math.floor(performance.timeOrigin);
     const embedded = personalDocument && !changedDuringNavigation;
     initialSession.readDocument = embedded;
+    const catalog = !changedDuringNavigation && /^#\/packages\/(php|go|python|node|terraform)$/.exec(location.hash);
+    const startCatalog = () => {
+      initialSession.catalogHash = catalog[0];
+      const path = '/api/v1/ecosystems/' + catalog[1] + '/packages?page=1&page_size=48&sort=name&summary=1&usage=0';
+      requests.set(path, get(path));
+    };
+    if (embedded && catalog) startCatalog();
     if (embedded && overview) {
       document.documentElement.setAttribute('data-show-overview', '');
       const guard = new AbortController();
@@ -78,10 +85,11 @@ try {
       const start = path => requests.set(path, get(path));
       start('/api/v1/me');
       start('/api/v1/systeminfo');
-      if (overview) Promise.all(requests.values()).then(responses => {
+      if (overview || catalog) Promise.all(requests.values()).then(responses => {
         if (initialSession?.requests !== requests || !responses.every(r => r?.ok)) return;
-        if (location.hash && location.hash !== '#/') return;
         if (localStorage.getItem('anchorage.authEpoch') !== epoch) return;
+        if (catalog && location.hash === catalog[0]) return startCatalog();
+        if (location.hash && location.hash !== '#/') return;
         start('/api/v1/projects');
         start('/api/v1/groups');
       }).catch(() => {});

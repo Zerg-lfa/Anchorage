@@ -40,6 +40,14 @@ func TestOverviewReaderIsolation(t *testing.T) {
 		if err != nil || len(rows) != 1 || len(rows[0]) != 1 || rows[0][0].Version != want {
 			t.Fatalf("expected %s, got %v, %v", want, rows, err)
 		}
+		var versions []string
+		err = s.VisitCatalogPage(ctx, FormatPyPI, []int64{p.ID}, 48, 0, func(a Artifact) {
+			versions = append(versions, a.Version)
+		})
+		if err != nil || len(versions) != 1 || versions[0] != want {
+			t.Fatalf("catalog page expected %s, got %v, %v", want, versions, err)
+		}
+
 	}
 	check("1.2.3")
 	if err := tx.Commit(); err != nil {

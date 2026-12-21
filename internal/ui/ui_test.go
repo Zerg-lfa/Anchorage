@@ -1578,3 +1578,48 @@ func TestOverviewCookieHint(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactCatalogPath(t *testing.T) {
+	runNode(t, jsDecls(t, "const catalogPageSize", "catalogPath")+`
+const params = id => new URL(catalogPath(id, 2, 'usage', 'lib', true), 'http://localhost').searchParams;
+const php = params('php');
+for (const [k,v] of Object.entries({summary:'1', usage:'0', page:'2', sort:'usage', q:'lib', vulnerable:'1'})) {
+ if (php.get(k) !== v) throw Error(k);
+}
+for (const id of ['python', 'go', 'node', 'terraform']) {
+ if (params(id).get('usage') !== '0') throw Error(id);
+}
+`)
+}
+
+func TestCatalogWithoutEmbeddedSession(t *testing.T) {
+	index, err := files.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := regexp.MustCompile("(?s)<script>(.*?)</script>").FindSubmatch(index)[1]
+	runNode(t, jsDecls(t, "const catalogPageSize", "catalogPath")+`
+ const assert=require('node:assert/strict');
+ const document={documentElement:{hasAttribute:()=>false}};
+ const sessionStorage={getItem:()=>null}, location={hash:'#/packages/python'};
+ let epoch=null;
+ const localStorage={getItem:()=>epoch};
+ async function start(ok,change=false) {
+  const calls=[];
+  const fetch=async path=>{calls.push(path);return {ok}};
+  `+string(script)+`
+  if(change)epoch='new';
+  await new Promise(resolve=>setImmediate(resolve));
+  return calls;
+ }
+ (async()=>{
+ const basic=['/api/v1/me','/api/v1/systeminfo'];
+ assert.deepEqual(await start(true),[...basic,catalogPath('python',1,'name')]);
+ assert.deepEqual(await start(false),basic);
+ location.hash='#/packages/python?q=custom';
+ assert.deepEqual(await start(true),basic);
+ location.hash='#/packages/python';
+ assert.deepEqual(await start(true,true),basic);
+ })().catch(e=>{console.error(e);process.exitCode=1});
+`)
+}

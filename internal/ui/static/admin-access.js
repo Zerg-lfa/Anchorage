@@ -312,15 +312,21 @@
     });
 
     // users and their own system role
-    const userRows = users.map((u) => {
-      const sel = h('select', { 'aria-label': t('Системная роль {user}', { user: u.username }) }, systemRoleOptions(defs, u.system_role));
+    const userRows = pagedRows(users, (u) => {
+      const sel = h('select', { 'aria-label': t('Системная роль {user}', { user: u.username }) },
+        h('option', { value: u.system_role }, systemRoleTitle(u.system_role)));
+      const expand = () => {
+        if (sel.options.length === 1) append(clear(sel), systemRoleOptions(defs, current));
+      };
+      sel.addEventListener('focus', expand);
+      sel.addEventListener('pointerdown', expand);
       let current = u.system_role;
       sel.addEventListener('change', async () => {
         const next = sel.value;
         sel.disabled = true;
         const r = await attempt(() => api('PUT', '/api/v1/users/' + u.id, { system_role: next }), t('Роль {user}: {role}', { user: u.username, role: systemRoleTitle(next) }));
         sel.disabled = false;
-        if (r === undefined) sel.value = current; else current = next;
+        if (r === undefined) sel.value = current; else u.system_role = current = next;
       });
       const endSessions = h('button', {
         type: 'button', class: 'sm',
@@ -333,7 +339,7 @@
         type: 'button', class: 'sm danger',
         onclick: async () => {
           if (!await confirmDialog(t('Отозвать CLI-секрет {user}?', { user: u.username }), t('docker / pip / composer / go с этим секретом перестанут работать; пользователь сможет выпустить новый.'), t('Отозвать'), true)) return;
-          if (await attempt(() => api('DELETE', '/api/v1/users/' + u.id + '/cli-secret'), t('CLI-секрет {user} отозван', { user: u.username })) !== undefined) revokeCli.remove();
+          if (await attempt(() => api('DELETE', '/api/v1/users/' + u.id + '/cli-secret'), t('CLI-секрет {user} отозван', { user: u.username })) !== undefined) { u.cli_secret_set = false; revokeCli.remove(); }
         },
       }, t('Отозвать CLI-секрет')) : null;
       return h('tr', {},
@@ -369,7 +375,7 @@
         h('p', { class: 'hint' }, t('Для пользователей SSO и LDAP роль пересчитывается при каждом входе, если у их провайдера есть сопоставления групп с системными ролями (раздел «Аутентификация»).')),
         h('div', { class: 'table-wrap' }, h('table', {},
           h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, t('Логин')), h('th', { scope: 'col' }, t('Источник')), h('th', { scope: 'col' }, t('Системная роль')), h('th', { scope: 'col' }, t('Последний вход')), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, t('Действия'))))),
-          h('tbody', {}, userRows)))));
+          userRows.body)), userRows.controls));
   }
 
   // ---------- page: user groups ----------

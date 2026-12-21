@@ -134,16 +134,12 @@ func (m *Module) reportFilter(w http.ResponseWriter, r *http.Request) (f store.V
 		f.ProjectIDs = []int64{proj.ID}
 		return f, typ, true
 	}
-	projects, err := m.d.Store.ListProjects(r.Context())
+	_, ids, _, err := m.readableProjects(r.Context(), p)
 	if err != nil {
 		m.internal(w, r, err)
 		return f, "", false
 	}
-	for _, proj := range projects {
-		if m.visible(r.Context(), p, proj) && m.d.Auth.Can(r.Context(), p, proj, auth.ActionRead) {
-			f.ProjectIDs = append(f.ProjectIDs, proj.ID)
-		}
-	}
+	f.ProjectIDs = ids
 	return f, typ, true
 }
 

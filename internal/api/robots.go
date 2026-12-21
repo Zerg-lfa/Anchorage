@@ -449,14 +449,18 @@ func (m *Module) listSystemRobots(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
+	robots, err := m.d.Store.ListProjectRobots(ctx)
+	if err != nil {
+		m.internal(w, r, err)
+		return
+	}
+	byProject := make(map[int64][]*store.Robot)
+	for _, rb := range robots {
+		id := *rb.ProjectID
+		byProject[id] = append(byProject[id], rb)
+	}
 	for _, proj := range projects {
-		id := proj.ID
-		rbs, err := m.d.Store.ListRobots(ctx, &id)
-		if err != nil {
-			m.internal(w, r, err)
-			return
-		}
-		for _, rb := range rbs {
+		for _, rb := range byProject[proj.ID] {
 			v := robotView(rb)
 			v.Project = proj.Name
 			out = append(out, v)

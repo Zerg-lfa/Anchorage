@@ -1005,6 +1005,8 @@ marked `"vulnerable": true` in the list).
 
 With `summary=1`, `older` is an empty array. The version count, repositories and latest version information are unchanged. Use the package detail endpoint or omit this parameter to get the full history.
 
+With `summary=1&usage=0`, the server skips loading consumer details and returns `used_by: null`. This does not imply zero consumers. Fetch the details with `GET /api/v1/ecosystems/{id}/packages/{name}`. Sorting by usage still works.
+
 `q` — name substring; `page` from 1; `page_size` — default 50, maximum 200;
 `sort` — `name` (default), `updated` (last change, newest first), `usage` (number of distinct
 consumer projects and images in `used_by`, descending; computed as an SQL aggregate over rows visible to the

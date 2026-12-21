@@ -159,17 +159,13 @@ func (m *Module) listArtifacts(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
-	items := []*artifactView{}
-	for _, a := range arts {
-		items = append(items, m.view(r.Context(), a, proj.Name))
-	}
-	if err := m.attachScans(r.Context(), items); err != nil {
+	items, err := m.artifactViews(r.Context(), arts)
+	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
-	if err := m.attachDockerTotals(r.Context(), items); err != nil {
-		m.internal(w, r, err)
-		return
+	for _, item := range items {
+		item.Project = proj.Name
 	}
 	app.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
 }
@@ -292,18 +288,10 @@ func (m *Module) search(w http.ResponseWriter, r *http.Request) {
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	limit := queryInt(r, "limit", 100, 1, 500)
-	projects, err := m.d.Store.ListProjects(r.Context())
+	projects, ids, _, err := m.readableProjects(r.Context(), p)
 	if err != nil {
 		m.internal(w, r, err)
 		return
-	}
-	ids := make([]int64, 0, len(projects))
-	names := make(map[int64]string, len(projects))
-	for _, proj := range projects {
-		if m.visible(r.Context(), p, proj) && m.d.Auth.Can(r.Context(), p, proj, auth.ActionRead) {
-			ids = append(ids, proj.ID)
-			names[proj.ID] = proj.Name
-		}
 	}
 	filter := store.ArtifactFilter{Format: format, Formats: cat, Query: q, TopLevel: !allParam(r), Limit: limit}
 	ctx := r.Context()
@@ -318,7 +306,7 @@ func (m *Module) search(w http.ResponseWriter, r *http.Request) {
 	items := make([]artifactView, len(shared))
 	for i, item := range shared {
 		items[i] = *item
-		items[i].Project = names[item.ProjectID]
+		items[i].Project = projects[item.ProjectID].Name
 	}
 	app.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
 }
@@ -328,6 +316,10 @@ func (m *Module) searchArtifacts(ctx context.Context, ids []int64, filter store.
 	if err != nil {
 		return nil, err
 	}
+	return m.artifactViews(ctx, arts)
+}
+
+func (m *Module) artifactViews(ctx context.Context, arts []*store.Artifact) ([]*artifactView, error) {
 	var dockerIDs []int64
 	for _, a := range arts {
 		if a.Format == store.FormatDocker {

@@ -661,6 +661,7 @@ const I18N = {
     'Загружена': 'Pushed',
     'Репозиторий': 'Repository',
     'Используется': 'Used',
+    'Где используется': 'Where used',
     'Недавние скачивания': 'Recent downloads',
     'Кто': 'Who',
     'Последний раз': 'Last time',

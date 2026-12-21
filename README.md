@@ -8,7 +8,7 @@
 **PHP (Composer)**, **Go (GOPROXY)**, **Python (PyPI)**, **Node.js (npm, включая Vue)**, **Terraform (модули)** — метаданные в SQLite
 или PostgreSQL, содержимое в файловой системе, **S3** (AWS, MinIO, Yandex Object Storage, K2 и др.), SMB или NFS.
 
-Текущая версия — **v0.11.0**. Что нового — [CHANGELOG.md](CHANGELOG.md); обзор для менеджеров и инженеров —
+Текущая версия — **v0.12.0**. Что нового — [CHANGELOG.md](CHANGELOG.md); обзор для менеджеров и инженеров —
 [docs/ABOUT.md](docs/ABOUT.md).
 
 ## Интерфейс

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -130,5 +131,62 @@ func TestCatalogSummaryPageScopeAndTotals(t *testing.T) {
 				t.Fatalf("scope %s page %s: got %+v, want %+v", who.user, page, got, full)
 			}
 		}
+	}
+}
+
+func TestComposerDeferredUsage(t *testing.T) {
+	e, _ := ecoFixture(t)
+	const path = "/api/v1/ecosystems/php/packages"
+	read := func(who cred, suffix string) map[string]any {
+		t.Helper()
+		var result map[string]any
+		if status := e.do(who, "GET", path+suffix, nil, &result); status != 200 {
+			t.Fatal(status)
+		}
+		return result
+	}
+	for _, who := range []cred{alice, bob, anon} {
+		for _, suffix := range []string{"", "&page_size=1", "&page_size=1&page=2", "&sort=usage", "&sort=updated", "&q=log", "&vulnerable=1"} {
+			url := "?summary=1" + suffix
+			expected := read(who, url)
+			for _, raw := range expected["items"].([]any) {
+				item := raw.(map[string]any)
+				if item["used_by"] == nil {
+					t.Fatal("missing usage")
+				}
+				item["used_by"] = nil
+			}
+			if got := read(who, url+"&usage=0"); !reflect.DeepEqual(got, expected) {
+				t.Fatalf("unexpected page %s", url)
+			}
+		}
+	}
+	if read(bob, "/acme/log")["used_by"] == nil {
+		t.Fatal("missing package detail")
+	}
+	const url = "?summary=1&usage=0"
+	before := read(bob, url)
+	e.addArtifact("shared", store.FormatComposer, "acme/log", "12.0.0", false)
+	after := read(bob, url)
+	if reflect.DeepEqual(before, after) || after["items"].([]any)[0].(map[string]any)["latest"].(map[string]any)["version"] != "12.0.0" {
+		t.Fatal("publication not visible")
+	}
+}
+
+func TestConcurrentComposerPage(t *testing.T) {
+	e, _ := ecoFixture(t)
+	for _, name := range []string{"z", "a", "b"} {
+		e.addArtifact("pubpkg", store.FormatComposer, "lib/"+name, "1.0.0", false)
+	}
+	for i := range 10 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			local := *e
+			local.t = t
+			var res ecoPage
+			if code := local.do(anon, "GET", "/api/v1/ecosystems/php/packages?summary=1&usage=0", nil, &res); code != 200 || len(res.Items) != 3 || res.Items[0].Name != "lib/a" || res.Items[2].Name != "lib/z" {
+				t.Fatalf("unexpected page %d %+v", code, res)
+			}
+		})
 	}
 }

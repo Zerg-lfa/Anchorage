@@ -710,6 +710,18 @@ func (s *Store) listRobotsDB(ctx context.Context, projectID *int64) ([]*Robot, e
 	if err != nil {
 		return nil, err
 	}
+	return scanRobotRows(rows)
+}
+
+func (s *Store) ListProjectRobots(ctx context.Context) ([]*Robot, error) {
+	rows, err := s.DB.QueryContext(ctx, `SELECT id, name, description, project_id, '' AS secret_hash, permissions, disabled, expires_at, created_at, short_name FROM robots WHERE project_id IS NOT NULL ORDER BY project_id, name`)
+	if err != nil {
+		return nil, err
+	}
+	return scanRobotRows(rows)
+}
+
+func scanRobotRows(rows *sql.Rows) ([]*Robot, error) {
 	defer rows.Close()
 	var out []*Robot
 	for rows.Next() {

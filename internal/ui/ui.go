@@ -51,7 +51,7 @@ import (
 //go:embed static/index.html static/i18n.js static/app.js static/admin-*.js static/upstream.js static/app.css static/fonts static/favicon.svg static/favicon-32.png static/apple-touch-icon.png
 var files embed.FS
 
-const indexCSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-XDPoja9hfrpQXUtLIZZBqD7Fh1ICzUIDlmf2frO2Ffg='; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const indexCSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-2VlzvQZB79rchCgWnNef36P0/27FqVGI/jaFlPeCLEY='; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 const (
 	cacheImmutable  = "public, max-age=31536000, immutable"

@@ -83,28 +83,21 @@ func (s *Store) ListFormatArtifacts(ctx context.Context, format string, projectI
 }
 
 func (s *Store) VisitPackageVersions(ctx context.Context, format string, projectIDs []int64, query string, visit func(Artifact)) error {
-	for len(projectIDs) > 0 {
-		n := min(len(projectIDs), 500)
-		q := `SELECT id,project_id,name,version,size,created_at,updated_at FROM artifacts WHERE format=? AND project_id IN (` + scanPlaceholders(n) + `)`
-		args := make([]any, n+1)
-		args[0] = format
-		for i, id := range projectIDs[:n] {
-			args[i+1] = id
-		}
-		projectIDs = projectIDs[n:]
-		if query != "" {
-			q += ` AND name LIKE ? ESCAPE '\'`
-			args = append(args, "%"+LikeEscape(query)+"%")
-		}
-		rows, err := s.DB.QueryContext(ctx, q, args...)
-		if err != nil {
-			return err
-		}
-		if err := visitPackageRows(rows, format, visit); err != nil {
-			return err
-		}
+	if len(projectIDs) == 0 {
+		return nil
 	}
-	return nil
+	visible, params := idsIn(s.dialect, "project_id", projectIDs)
+	q := "SELECT id,project_id,name,version,size,created_at,updated_at FROM artifacts WHERE format=? AND " + visible
+	args := append([]any{format}, params...)
+	if query != "" {
+		q += ` AND name LIKE ? ESCAPE '\'`
+		args = append(args, "%"+LikeEscape(query)+"%")
+	}
+	rows, err := s.projectReader().QueryContext(ctx, q, args...)
+	if err != nil {
+		return err
+	}
+	return visitPackageRows(rows, format, visit)
 }
 
 func visitPackageRows(rows *sql.Rows, format string, visit func(Artifact)) error {

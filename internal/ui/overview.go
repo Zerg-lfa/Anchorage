@@ -21,6 +21,7 @@ type serviceCard struct {
 type serviceBlock struct {
 	Name  string
 	Cards []serviceCard
+	More  []serviceCard
 }
 
 var overviewTemplate = template.Must(template.New("overview").Parse(`
@@ -31,7 +32,7 @@ var overviewTemplate = template.Must(template.New("overview").Parse(`
 <div class="stat-row">{{range 4}}<div class="stat">{{template "bars"}}</div>{{end}}</div>
 <section class="ov-section"><div class="section-head"><h2>{{.Services}}</h2></div>
 {{range .Blocks}}<div class="group-block">{{if .Name}}<div class="group-head"><h3>{{.Name}}</h3></div>{{end}}
-<div class="grid">{{range .Cards}}<a class="card" href="#/projects/{{.Name}}"><div class="card-title"><span class="name">{{.Name}}</span><span class="badge vis-{{.Scope}}" title="{{.Hint}}">{{.Visibility}}</span></div>{{if .Description}}<p class="desc">{{.Description}}</p>{{end}}<div class="chips">{{if .Docker}}<span class="chip fmt-docker" title="Docker: {{.Docker}}">Docker<span class="n">{{.Docker}}</span></span>{{else}}<span class="small muted">{{$.Empty}}</span>{{end}}</div><div class="stats"><span>{{.Count}}</span><span>{{.Usage}}</span>{{if .Role}}<span>{{.Role}}</span>{{end}}</div></a>{{end}}</div></div>{{end}}
+<div class="grid">{{range .Cards}}<a class="card" href="#/projects/{{.Name}}"><div class="card-title"><span class="name">{{.Name}}</span><span class="badge vis-{{.Scope}}" title="{{.Hint}}">{{.Visibility}}</span></div>{{if .Description}}<p class="desc">{{.Description}}</p>{{end}}<div class="chips">{{if .Docker}}<span class="chip fmt-docker" title="Docker: {{.Docker}}">Docker<span class="n">{{.Docker}}</span></span>{{else}}<span class="small muted">{{$.Empty}}</span>{{end}}</div><div class="stats"><span>{{.Count}}</span><span>{{.Usage}}</span>{{if .Role}}<span>{{.Role}}</span>{{end}}</div></a>{{end}}{{range .More}}<a class="card" data-summary href="#/projects/{{.Name}}">{{.Name}}</a>{{end}}</div></div>{{end}}
 </section></div>
 {{define "bars"}}<div class="skeleton"><span class="sk-bar"></span><span class="sk-bar"></span></div>{{end}}`))
 
@@ -145,8 +146,12 @@ func renderOverview(data *api.Bootstrap) []byte {
 	if len(blocks) > 1 && groups[0] != nil {
 		groups[0].Name = tr("Без группы", "No group")
 	}
+	remaining := 48
 	for _, b := range blocks {
 		sort.SliceStable(b.Cards, func(i, j int) bool { return order.CompareString(b.Cards[i].Name, b.Cards[j].Name) < 0 })
+		n := min(remaining, len(b.Cards))
+		b.Cards, b.More = b.Cards[:n], b.Cards[n:]
+		remaining -= n
 	}
 	var buf bytes.Buffer
 	err := overviewTemplate.Execute(&buf, map[string]any{

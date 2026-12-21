@@ -777,7 +777,7 @@ async function api(method, path, body) {
 const catalogPageSize = 48;
 
 function catalogPath(id, page, sort, query, vulnerable, framework) {
-  const qs = new URLSearchParams({ page: String(page), page_size: String(catalogPageSize), sort, summary: '1' });
+  const qs = new URLSearchParams({ page: String(page), page_size: String(catalogPageSize), sort, summary: '1', usage: '0' });
   if (query) qs.set('q', query);
   if (vulnerable) qs.set('vulnerable', '1');
   if (framework) qs.set('framework', framework);
@@ -1097,7 +1097,7 @@ async function loadNav() {
   await loadProjectNav();
 }
 
-async function loadProjectNav(ctx, deferCounts = false, preview, reuse) {
+async function loadProjectNav(ctx, deferCounts = false, preview, reuse, deferSidebar = false) {
   const generation = sessionGeneration;
   const request = state.navRequest = {};
   const current = () => request === state.navRequest && generation === sessionGeneration && (!ctx || ctx.alive());
@@ -1133,7 +1133,7 @@ async function loadProjectNav(ctx, deferCounts = false, preview, reuse) {
   state.groups = gr.status === 'fulfilled' && Array.isArray(gr.value) ? gr.value : [];
   state.groupsError = gr.status === 'fulfilled' ? null : (gr.reason || new Error('groups'));
   const blocks = ctx && state.projects ? groupedProjects(serviceProjects()) : null;
-  renderSidebar(blocks);
+  if (!deferSidebar) renderSidebar(blocks);
   return blocks;
 }
 
@@ -2103,7 +2103,8 @@ async function route() {
   });
   try {
     await r.fn(ctx, ...params);
-    if (ctx.alive() && (path === '/search' || pm) && state.ecosystems === null && !inflightGets.has('/api/v1/ecosystems')) refreshEcosystems(ctx);
+    if (ctx.alive() && (path === '/search' || pm || path.startsWith('/admin/') || path.startsWith('/docs') ||
+        path === '/account' || /^\/packages\/[a-z]+\//.test(path)) && state.ecosystems === null && !inflightGets.has('/api/v1/ecosystems')) refreshEcosystems(ctx);
   } catch (e) {
     ctx.render(errorState(e));
   }
@@ -2321,7 +2322,7 @@ function earlyServiceSection(root, blocks) {
     for (const [j, p] of block.projects.entries()) {
       const link = links[j];
       if (link.getAttribute('href') !== '#/projects/' + encodeURIComponent(p.name) ||
-          (link.querySelector('.desc')?.textContent || '') !== (p.description || '')) return null;
+          (!link.hasAttribute('data-summary') && (link.querySelector('.desc')?.textContent || '') !== (p.description || ''))) return null;
     }
   }
   return section;
@@ -2776,7 +2777,11 @@ async function viewOverview(ctx) {
       const grid = wrap.lastElementChild;
       if (wrap.firstElementChild !== grid) wrap.firstElementChild.remove();
       if (groupHead) wrap.prepend(groupHead);
-      if (!early.hasAttribute('data-rendered')) b.projects.forEach((p, index) => completeProjectCard(grid.children[index], p));
+      b.projects.forEach((p, index) => {
+        const card = grid.children[index];
+        if (card.hasAttribute('data-summary')) card.replaceWith(projectCard(p));
+        else if (!early.hasAttribute('data-rendered')) completeProjectCard(card, p);
+      });
     } else {
       svc.append(h('div', { class: 'group-block', id: 'grp-' + b.key, role: 'group', 'aria-label': title }, groupHead,
         h('div', { class: 'grid' }, b.projects.map(p => cards?.get('#/projects/' + encodeURIComponent(p.name)) || projectCard(p)))));
@@ -3282,6 +3287,7 @@ async function tabArtifacts(p, body, category, early) {
   }
   let request = 0;
   async function load() {
+    clearTimeout(timer);
     if (!body.isConnected) return;
     const current = ++request;
     clear(list).append(loading(t('Загрузка пакетов…')));
@@ -3325,7 +3331,7 @@ async function tabArtifacts(p, body, category, early) {
     append(list, confirmed ? null : viewEl, pager(page, Math.ceil(res.total / pageSize), res.total, (n) => { page = n; load(); }));
   }
   let timer;
-  q.addEventListener('input', () => { request++; clearTimeout(timer); timer = setTimeout(() => { page = 1; load(); }, 300); });
+  q.addEventListener('input', () => { request++; clearTimeout(timer); timer = setTimeout(() => { page = 1; load(); }, 80); });
   drawChips();
   append(body, h('div', { class: 'toolbar' }, q, chipsBox, viewToggle, h('span', { class: 'spacer' }), state.me ? scanAllButton(p) : null), list);
   setHashParam('view', pkgViewParam(view, lsGet(PKG_VIEW_KEY, '')));
@@ -3334,6 +3340,20 @@ async function tabArtifacts(p, body, category, early) {
 
 // pager: «← Назад · Страница N из M · всего T · Вперёд →» (null for one page);
 // go(n) loads page n.
+function pagedRows(items, render, start = 0) {
+  const size = 50;
+  const body = h('tbody', {});
+  const controls = items.length > size ? h('div', {}) : null;
+  const draw = page => {
+    const offset = (page - 1) * size;
+    clear(body);
+    for (let i = offset; i < Math.min(offset + size, items.length); i++) body.append(render(items[i], i));
+    if (controls) clear(controls).append(pager(page, Math.ceil(items.length / size), items.length, draw));
+  };
+  draw(1 + Math.floor(Math.max(0, start) / size));
+  return { body, controls };
+}
+
 function pager(page, pages, total, go) {
   if (!(pages > 1)) return null;
   return h('div', { class: 'row pager' },
@@ -3477,7 +3497,10 @@ async function tabImages(p, body, early) {
   const list = h('div', { 'aria-live': 'polite' });
   let page = 1;
   const host = registryHost();
+  let timer, request = 0;
   async function load() {
+    clearTimeout(timer);
+    const current = ++request;
     if (generation !== sessionGeneration || !list.isConnected) return;
     clear(list).append(loading(t('Загрузка образов…')));
     const path = repositoriesPath(p.name, sortSel.value, page, q.value);
@@ -3487,11 +3510,11 @@ async function tabImages(p, body, early) {
     try {
       res = await pending;
     } catch (e) {
-      if (generation !== sessionGeneration || !list.isConnected) return;
+      if (generation !== sessionGeneration || current !== request || !list.isConnected) return;
       clear(list).append(errorState(e, load));
       return;
     }
-    if (generation !== sessionGeneration || !list.isConnected) return;
+    if (generation !== sessionGeneration || current !== request || !list.isConnected) return;
     clear(list);
     const items = Array.isArray(res.items) ? res.items : [];
     if (!items.length) {
@@ -3501,10 +3524,10 @@ async function tabImages(p, body, early) {
     append(list, repoTable(items, p, host, load),
       pager(page, Math.ceil((Number(res.total) || 0) / REPO_PAGE_SIZE), res.total, (n) => { page = n; load(); }));
   }
-  let timer;
   q.addEventListener('input', () => {
+    request++;
     clearTimeout(timer);
-    timer = setTimeout(() => { setHashParam('q', q.value.trim()); page = 1; load(); }, 300);
+    timer = setTimeout(() => { if (!list.isConnected) return; setHashParam('q', q.value.trim()); page = 1; load(); }, 80);
   });
   sortSel.addEventListener('change', () => { setHashParam('sort', sortSel.value === 'name' ? '' : sortSel.value); page = 1; load(); });
   const imports = state.me ? h('span', { class: 'toolbar-slot' }) : null;
@@ -3596,7 +3619,10 @@ async function tabImageRepo(p, body, repo) {
     const cmd = repoPullCommand(registryHost(), p.name, repo, r.latest);
     if (cmd) head.append(codeBlock((p.public ? '' : 'docker login ' + shq(registryHost()) + '\n') + cmd, 'shell'));
   }).catch(() => { clear(head).append(h('h2', { class: 'repo-title' }, folderIcon(), h('span', {}, repo))); });
+  let timer, request = 0;
   async function load() {
+    clearTimeout(timer);
+    const current = ++request;
     clear(list).append(loading(t('Загрузка образов…')));
     const qs = new URLSearchParams({ category: 'images', format: 'docker', repository: repo, page: String(page), page_size: String(REPO_IMAGES_PAGE_SIZE) });
     if (tagQ.value.trim()) qs.set('tag', tagQ.value.trim());
@@ -3605,9 +3631,11 @@ async function tabImageRepo(p, body, repo) {
     try {
       res = await api('GET', base + '/artifacts?' + qs);
     } catch (e) {
+      if (current !== request || !list.isConnected) return;
       clear(list).append(errorState(e, load));
       return;
     }
+    if (current !== request || !list.isConnected) return;
     clear(list);
     const items = (res.items || []).filter((a) => a.format === 'docker' && a.name === repo);
     if (!items.length) {
@@ -3634,10 +3662,10 @@ async function tabImageRepo(p, body, repo) {
       }
     }
   }
-  let timer;
   tagQ.addEventListener('input', () => {
+    request++;
     clearTimeout(timer);
-    timer = setTimeout(() => { setHashParam('tag', tagQ.value.trim()); page = 1; load(); }, 300);
+    timer = setTimeout(() => { if (!list.isConnected) return; setHashParam('tag', tagQ.value.trim()); page = 1; load(); }, 80);
   });
   onlyTagged.addEventListener('change', () => { setHashParam('tagged', onlyTagged.checked ? '1' : ''); page = 1; load(); });
   await load();
@@ -4487,7 +4515,8 @@ async function tabRobots(p, body) {
 async function viewSystemRobots(ctx) {
   const base = '/api/v1/robots';
   ctx.render(pageHead({ title: t('Системные роботы'), crumbs: [[t('Администрирование')], [t('Системные роботы')]] }), loading());
-  const projects = await api('GET', '/api/v1/projects');
+  const projects = state.projects && typeof initialSession !== 'undefined' && initialSession?.embedded
+    ? state.projects : await api('GET', '/api/v1/projects');
   const secretBox = h('div', {});
   const listBox = h('div', {});
   async function reload(secretRes) {
@@ -4930,8 +4959,9 @@ function usageBlock(item) {
     return wrap;
   }
   const chips = h('ul', { class: 'uchips' });
+  const render = [];
   for (const p of u.projects) {
-    chips.append(h('li', {}, h('a', {
+    render.push(() => h('li', {}, h('a', {
       class: 'uchip' + (p.outdated === true ? ' outdated' : ''), href: '#/projects/' + encodeURIComponent(p.name),
       title: p.outdated === true ? t('Проект использует не последнюю версию') : null,
     }, h('span', { class: 'uk' }, t('проект')), h('span', { class: 'un' }, p.name),
@@ -4942,7 +4972,7 @@ function usageBlock(item) {
     const one = g.images.length === 1 ? g.images[0] : null;
     const name = g.project + '/' + g.repository;
     const builds = g.images.length > 1 ? nBuilds(g.images.length) : '';
-    chips.append(h('li', {}, h('a', {
+    render.push(() => h('li', {}, h('a', {
       class: 'uchip img' + (g.outdated ? ' outdated' : ''), href: one ? imageHref(one) : imageRepoHref(g.project, g.repository),
       title: t('Открыть образ {image}', { image: name }) + (builds ? ' (' + builds + ')' : '') + (g.outdated ? t(' — содержит не последнюю версию пакета') : ''),
     }, h('span', { class: 'uk' }, t('образ')), h('span', { class: 'un' }, name),
@@ -4951,12 +4981,13 @@ function usageBlock(item) {
     g.outdated ? h('span', { class: 'uo' }, t('устаревшая версия')) : null)));
   }
   // Many consumers: the first USAGE_CHIPS chips, the rest behind «Ещё N».
-  const all = [...chips.children];
-  if (all.length > USAGE_CHIPS) {
-    const rest = all.slice(USAGE_CHIPS);
-    rest.forEach((li) => li.classList.add('hidden'));
-    const more = h('button', { type: 'button', class: 'sm' }, t('Ещё {n}', { n: rest.length }));
-    more.addEventListener('click', () => { rest.forEach((li) => li.classList.remove('hidden')); more.remove(); });
+  for (const make of render.slice(0, USAGE_CHIPS)) chips.append(make());
+  if (render.length > USAGE_CHIPS) {
+    const more = h('button', { type: 'button', class: 'sm' }, t('Ещё {n}', { n: render.length - USAGE_CHIPS }));
+    more.addEventListener('click', () => {
+      more.parentNode.remove();
+      for (const make of render.slice(USAGE_CHIPS)) chips.append(make());
+    });
     chips.append(h('li', {}, more));
   }
   wrap.append(chips);
@@ -4994,7 +5025,9 @@ function pkgCard(eco, item) {
   card.append(head, meta);
   const repos = repoChips(item);
   if (repos.length) card.append(h('div', { class: 'pkg-repos' }, repos));
-  card.append(usageBlock(item));
+  card.append(item.used_by === null
+    ? h('div', { class: 'usage' }, h('a', { href: packageHref(eco.id, item.name) }, t('Где используется')))
+    : usageBlock(item));
   if (older.total > 0) {
     const id = 'pkg-older-' + (++pkgSeq);
     const body = h('div', { class: 'older', id, hidden: true });
@@ -5061,7 +5094,7 @@ function pkgRowsTable(eco, items) {
       h('td', { class: 'num' }, versions ? String(versions) : '—'),
       h('td', {}, repos.length ? [h('a', { href: '#/projects/' + encodeURIComponent(repos[0]) }, repos[0]),
         repos.length > 1 ? h('span', { class: 'muted', title: repos.slice(1).join(', ') }, ' +' + (repos.length - 1)) : null] : '—'),
-      h('td', { class: 'meta' }, used ? used + ' ' + plural(used, 'использование', 'использования', 'использований') : t('не используется'),
+      h('td', { class: 'meta' }, it.used_by === null ? h('a', { href }, t('Где используется')) : used ? used + ' ' + plural(used, 'использование', 'использования', 'использований') : t('не используется'),
         u.outdated ? h('div', { class: 'pkg-outdated' }, t('устаревшая версия')) : null),
       h('td', { class: 'meta num' }, fmtBytes(latest.size)),
       h('td', { class: 'meta' }, fmtDate(latest.pushed_at)),
@@ -5249,6 +5282,7 @@ async function viewEcosystem(ctx, id) {
   }
   let request = 0, lastPage = null;
   async function load() {
+    clearTimeout(timer);
     if (!ctx.alive()) return;
     const current = ++request;
     lastPage = null;
@@ -5318,7 +5352,7 @@ async function viewEcosystem(ctx, id) {
     }
   }
   let timer;
-  q.addEventListener('input', () => { request++; clearTimeout(timer); timer = setTimeout(() => { page = 1; load(); }, 300); });
+  q.addEventListener('input', () => { request++; clearTimeout(timer); timer = setTimeout(() => { page = 1; load(); }, 80); });
   sort.addEventListener('change', () => { page = 1; load(); });
   const initialPage = load();
   drawStats(null, null);
@@ -5367,16 +5401,22 @@ async function viewPackage(ctx, id, name) {
   out.push(packageWatchBlock(known, String(item.name || name), item));
 
   out.push(sectionHead(t('Версии'), null, null));
-  const tbody = h('tbody', {});
+  const projects = new Map((state.projects || []).map(p => [p.name, p]));
   const wantV = state.route.query.get('v');
   let focusRow = null;
-  versions.forEach((v, i) => {
+  const start = wantV ? versions.findIndex(v => String(v.version) === wantV) : 0;
+  const rows = pagedRows(versions, (v, i) => {
     const vv = String(v.version);
-    const proj = (state.projects || []).find((p) => p.name === v.project) || null;
-    const detail = h('tr', { class: 'detail hidden', id: 'pkgv-' + (++pkgSeq) }, h('td', { colspan: 7, class: 'detail-cell' }));
-    const btn = h('button', { type: 'button', class: 'sm', 'aria-expanded': 'false', 'aria-controls': detail.id }, t('Как установить'));
+    const proj = projects.get(v.project) || null;
+    let detail;
+    const btn = h('button', { type: 'button', class: 'sm', 'aria-expanded': 'false' }, t('Как установить'));
     let filled = false;
     const toggle = async () => {
+      if (!detail) {
+        detail = h('tr', { class: 'detail hidden', id: 'pkgv-' + (++pkgSeq) }, h('td', { colspan: 7, class: 'detail-cell' }));
+        btn.setAttribute('aria-controls', detail.id);
+        row.after(detail);
+      }
       const open = detail.classList.contains('hidden');
       detail.classList.toggle('hidden', !open);
       btn.setAttribute('aria-expanded', open ? 'true' : 'false');
@@ -5396,7 +5436,7 @@ async function viewPackage(ctx, id, name) {
     };
     btn.addEventListener('click', toggle);
     const openVulns = async () => {
-      if (detail.classList.contains('hidden')) await toggle();
+      if (!detail || detail.classList.contains('hidden')) await toggle();
       const hd = detail.querySelector('.vuln-h');
       if (hd) { hd.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' }); hd.focus({ preventScroll: true }); }
     };
@@ -5404,21 +5444,22 @@ async function viewPackage(ctx, id, name) {
     const used = vu ? vu.images.length + vu.projects.length : pkgVersionUsers(item.used_by, vv, v.version_normalized);
     const vsi = scanInfo(v.scan, i === 0 && vv === lv ? item.vulnerable : false);
     const cves = v.scan === undefined ? badge(vsi.label, 'scan ' + vsi.cls) : cveCircles(v.scan, { onOpen: openVulns });
-    tbody.append(h('tr', { class: vsi.vulnerable ? 'vuln-row' : null },
+    const row = h('tr', { class: vsi.vulnerable ? 'vuln-row' : null },
       h('td', { class: 'mono' }, vv, vv === lv ? [' ', badge(t('последняя'), 'kind')] : vv === pre ? [' ', badge(t('пре-релиз'))] : null),
       h('td', { class: 'meta' }, fmtDate(v.pushed_at)),
       h('td', { class: 'meta num' }, fmtBytes(v.size)),
       h('td', {}, v.project ? h('a', { href: '#/projects/' + encodeURIComponent(v.project) }, v.project) : '—'),
       h('td', { class: 'cve-cell' }, cves),
       h('td', { class: 'num' }, used ? String(used) : '—'),
-      h('td', { class: 'actions' }, btn)), detail);
+      h('td', { class: 'actions' }, btn));
     if (wantV && wantV === vv) focusRow = { btn, openVulns, vulnerable: cveModel(v.scan).state === 'found' };
-  });
+    return row;
+  }, start);
   out.push(h('div', { class: 'table-wrap' }, h('table', {},
     h('thead', {}, h('tr', {}, h('th', { scope: 'col' }, t('Версия')), h('th', { scope: 'col' }, t('Загружена')), h('th', { scope: 'col' }, t('Размер')),
       h('th', { scope: 'col' }, t('Репозиторий')), h('th', { scope: 'col' }, t('Уязвимости'), ' ', cveLegend({ hidden: true })), h('th', { scope: 'col' }, t('Используется')),
       h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, t('Действия'))))),
-    tbody)));
+    rows.body)), rows.controls);
 
   const dl = Array.isArray(item.recent_downloads) ? item.recent_downloads.filter(Boolean) : [];
   if (dl.length) {
@@ -5537,7 +5578,7 @@ async function viewUsers(ctx) {
   const [users, defs, groups] = await Promise.all([api('GET', '/api/v1/users'), roleDefs(true), api('GET', '/api/v1/user-groups').catch(() => [])]);
   if (!ctx.alive()) return;
   const reload = () => route();
-  const rows = users.map((u) => h('tr', {},
+  const rows = pagedRows(users, (u) => h('tr', {},
     h('td', {}, h('a', { href: '#/admin/users/' + u.id }, u.username), u.display_name ? h('div', { class: 'small muted' }, u.display_name) : null),
     h('td', {}, u.email || '—'),
     h('td', {}, u.is_admin ? badge(t('администратор'), 'ok') : badge(systemRoleTitle(u.system_role)),
@@ -5601,7 +5642,7 @@ async function viewUsers(ctx) {
   ctx.render(pageHead({ title: t('Пользователи'), crumbs, sub: users.length + ' ' + plural(users.length, 'учётная запись', 'учётные записи', 'учётных записей') }),
     h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, t('Логин')), h('th', {}, 'E-mail'), h('th', {}, t('Системная роль')), h('th', {}, t('Создан')), h('th', {}, h('span', { class: 'sr-only' }, t('Действия'))))),
-      h('tbody', {}, rows))),
+      rows.body)), rows.controls,
     h('form', {
       class: 'panel', style: 'margin-top:16px',
       onsubmit: async (ev) => {
@@ -6017,12 +6058,12 @@ async function viewAudit(ctx) {
 async function viewSystem(ctx) {
   const crumbs = [[t('Администрирование')], [t('Обзор системы')]];
   ctx.render(pageHead({ title: t('Обзор системы'), crumbs }), loading());
+  const generation = sessionGeneration;
   const s = await api('GET', '/api/v1/systeminfo');
+  if (generation !== sessionGeneration || !ctx.alive()) return;
   state.sys = s;
-  let scanners = null;
-  try { scanners = await api('GET', '/api/v1/scanners'); } catch (e) { /* optional */ }
   const result = h('div', {});
-  const scannerList = Array.isArray(scanners) ? scanners : (scanners && scanners.scanners) || [];
+  const health = h('div', { role: 'status' }, t('Загрузка…'));
   const gcBtn = h('button', {
     type: 'button', class: 'primary',
     onclick: async () => {
@@ -6044,11 +6085,22 @@ async function viewSystem(ctx) {
         h('dt', {}, t('Квота проекта по умолчанию')), h('dd', {}, s.default_project_quota_bytes > 0 ? fmtBytes(s.default_project_quota_bytes) : t('без ограничений')),
         h('dt', {}, t('Проектов / групп')), h('dd', {}, (state.projects ? state.projects.length : '—') + ' / ' + state.groups.length),
         h('dt', {}, t('Сканер уязвимостей')), h('dd', {}, s.scanner_enabled ? badge(t('включён'), 'ok') : badge(t('выключен'), 'off'))),
-      scannerList.length ? h('ul', {}, scannerList.map((sc) => h('li', {}, sc.name, ' (', (sc.formats || []).join(', '), ') ',
-        sc.available ? badge(t('доступен'), 'ok') : badge(t('недоступен'), 'off'), sc.error ? h('span', { class: 'small muted' }, ' ' + sc.error) : null))) : null),
+      health),
     h('div', { class: 'panel' }, h('h2', {}, t('Сборка мусора')),
       h('p', { class: 'muted small' }, t('Удаляет блобы Docker-образов, на которые не ссылается ни один манифест.')),
       s.gc_available === false ? h('p', { class: 'small muted' }, t('Сборка мусора не подключена на этом сервере.')) : gcBtn, result));
+  api('GET', '/api/v1/scanners').then(data => {
+    if (generation !== sessionGeneration || !ctx.alive()) return;
+    const scanners = Array.isArray(data) ? data : data?.scanners;
+    clear(health);
+    if (!Array.isArray(scanners) || !scanners.length) return;
+    health.append(h('ul', {}, scanners.map(sc => h('li', {}, sc.name, ' (', (sc.formats || []).join(', '), ') ',
+      sc.available ? badge(t('доступен'), 'ok') : badge(t('недоступен'), 'off'),
+      sc.checked_at ? h('span', { class: 'small muted' }, ' · ' + fmtDate(sc.checked_at)) : null,
+      sc.error ? h('span', { class: 'small muted' }, ' ' + sc.error) : null))));
+  }).catch(e => {
+    if (generation === sessionGeneration && ctx.alive()) clear(health).append(errText(e));
+  });
 }
 
 // ---------- documentation ----------
@@ -6525,10 +6577,13 @@ async function boot(scriptsReady) {
     clear($('app')).append(errorState(error, retryAll));
     return;
   }
-  const project = state.me && !state.auth && typeof initialSession !== 'undefined' && initialSession?.embedded &&
-    /^\/projects\/[^/]+(?:\/|$)/.test(parseHash().path);
-  if (!state.me || state.auth || (!project && location.hash && location.hash !== '#/')) clearInitialSession();
-  await Promise.all([project ? loadProjectNav(null, true) : preloadNav(location.hash, true), parseHash().path.startsWith('/docs') ? loadDocs() : null]);
+  const path = parseHash().path;
+  const embedded = state.me && !state.auth && typeof initialSession !== 'undefined' && initialSession?.embedded &&
+    !gated() && path !== '/login' && path !== '/sso';
+  const catalogStarted = typeof initialSession !== 'undefined' && initialSession?.catalogHash === location.hash;
+  if (!state.me || state.auth || (!embedded && !catalogStarted && path !== '/')) clearInitialSession();
+  const useNav = embedded && path !== '/' && path !== '/packages' && path !== '/packages/repos';
+  await Promise.all([useNav ? loadProjectNav(null, true, null, null, true) : preloadNav(location.hash, true), path.startsWith('/docs') ? loadDocs() : null]);
   if (generation !== sessionGeneration) return;
   if (!location.hash) history.replaceState(null, '', '#/');
   window.addEventListener('hashchange', route);
@@ -6540,7 +6595,7 @@ async function boot(scriptsReady) {
 }
 
 boot(new Promise(resolve => document.addEventListener('DOMContentLoaded', () => {
-  if (document.hidden || !document.querySelector('.early-overview') ||
+  if (document.hidden || !document.documentElement.hasAttribute('data-show-overview') ||
       performance.getEntriesByName('first-contentful-paint').length) {
     resolve();
     return;
