@@ -92,3 +92,34 @@ func TestDockerTopLevelAndMigration403(t *testing.T) {
 		}
 	}
 }
+
+func TestDockerMetadataEscapedKeys(t *testing.T) {
+	s, err := testDBOpener(t)()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if s.dialect != dialectPostgres {
+		t.Skip("PostgreSQL")
+	}
+	ctx := t.Context()
+	p := &Project{Name: "escaped"}
+	if err := s.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for version, meta := range map[string]string{
+		"child":  `{}`,
+		"parent": `{"manif\u0065sts":[{"digest":"child"}]}`,
+		"ref":    `{"subj\u0065ct":"child"}`,
+		"att":    `{"layers":[{"mediaType":"application\/vnd.in-toto+json"}]}`,
+	} {
+		a := &Artifact{ProjectID: p.ID, Format: FormatDocker, Name: "test", Version: version, Digest: version, Metadata: []byte(meta)}
+		if err := s.UpsertArtifact(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := s.ListArtifacts(ctx, ArtifactFilter{ProjectID: p.ID, TopLevel: true})
+	if err != nil || len(rows) != 1 || rows[0].Version != "parent" {
+		t.Fatalf("rows %v err %v", rows, err)
+	}
+}

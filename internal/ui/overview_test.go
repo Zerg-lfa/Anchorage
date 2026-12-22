@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -103,12 +104,39 @@ func TestOverviewPreviewLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(renderOverview(&data))
-	if strings.Count(html, `class="stats"`) != 48 || strings.Count(html, "data-summary") != 12 {
+	if strings.Count(html, `class="grid"`) != 4 || strings.Count(html, `class="stats"`) != 16 || strings.Count(html, "data-summary") != 44 {
 		t.Fatal("unexpected preview size")
 	}
 	for i := range projects {
 		if strings.Count(html, fmt.Sprintf(`href="#/projects/p%02d"`, i)) != 1 {
 			t.Fatalf("project %d missing or duplicated", i)
 		}
+	}
+}
+
+func TestSummaryLinks(t *testing.T) {
+	if got := summaryLinks([]string{"sample.project-2"}); got != `<a class="card" data-summary href="#/projects/sample.project-2">sample.project-2</a>` {
+		t.Fatal(got)
+	}
+	for _, name := range []string{"", "a&b", "a/b", "a?<x>", `a" onclick="x`, "a#b", "a%00"} {
+		if summaryLinks([]string{"safe", name}) != "" {
+			t.Fatal(name)
+		}
+	}
+}
+
+func TestSessionHeadBeforeBootstrap(t *testing.T) {
+	m := New(nil)
+	for _, enc := range []string{"", "gzip"} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("Accept-Encoding", enc)
+		m.bootstrap = func(*http.Request) (*api.Bootstrap, error) {
+			if !w.Flushed || w.Body.Len() == 0 {
+				t.Fatal("session head blocked on bootstrap")
+			}
+			return nil, context.Canceled
+		}
+		m.streamIndex(w, req)
 	}
 }

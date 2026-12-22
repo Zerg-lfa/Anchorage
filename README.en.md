@@ -8,7 +8,7 @@ A unified artifact registry for **Docker/OCI images** and **PHP (Composer)**, **
 **Python (PyPI)**, **Node.js (npm, Vue included)** packages and **Terraform (modules)** — metadata in SQLite or
 PostgreSQL, content on the filesystem, **S3** (AWS, MinIO, any S3-compatible store), SMB or NFS.
 
-Current version — **v0.12.0**. What's new — [CHANGELOG.md](CHANGELOG.md); overview for managers and engineers —
+Current version — **v0.13.0**. What's new — [CHANGELOG.md](CHANGELOG.md); overview for managers and engineers —
 [docs/en/ABOUT.md](docs/en/ABOUT.md).
 
 Official image on Docker Hub: [`azayanchkovskiy/anchorage`](https://hub.docker.com/r/azayanchkovskiy/anchorage)
@@ -155,6 +155,8 @@ pinned to a node; PostgreSQL is recommended for Kubernetes. Details and backups 
 [docs/en/STORAGE.md](docs/en/STORAGE.md#metadata-database-sqlite-or-postgresql).
 
 Set the PostgreSQL connection limit per replica with `database.max_open_conns` or `ANCHORAGE_DB_MAX_OPEN_CONNS`. Zero or an omitted setting keeps the default of 25. Allow for all replicas and reserve capacity for background jobs and administration.
+
+The `docker-compose.postgres.yml` overlay disables PostgreSQL JIT for Anchorage connections to reduce compilation overhead on short queries against large projects. For a direct connection to an external database, append `&jit=off` to the example URL or `jit=off` to a `key=value` connection string. If you use a proxy, check that it supports this parameter. Remove the parameter and reconnect to restore the server default.
 
 The `minio/minio` image is no longer published on Docker Hub, so the local S3 in compose is SeaweedFS
 (`chrislusf/seaweedfs:4.47`); an existing MinIO can be connected via `ANCHORAGE_S3_*`.

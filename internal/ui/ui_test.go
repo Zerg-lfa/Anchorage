@@ -618,7 +618,7 @@ for (const [me, p, act, role, want] of cases) if (canAct(me, p, act, role) !== w
 `)
 	// The row and toolbar actions go through the check.
 	b, _ := files.ReadFile("static/app.js")
-	for _, want := range []string{"guardAction(btn, canAct(state.me, p.name, 'scan',", "guardAction(delBtn, mayDelete)", "guardAction(scanBtn, mayScan)", "guardAction(scanBtn, canAct(", "guardAction(delBtn, canAct(", "'aria-controls': detail.id"} {
+	for _, want := range []string{"guardAction(btn, canAct(state.me, p.name, 'scan',", "guardAction(delBtn, mayDelete)", "guardAction(scanBtn, mayScan)", "guardAction(scanBtn, canAct(", "guardAction(delBtn, canAct(", "expander.setAttribute('aria-controls', detail.id)"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("app.js lacks %q", want)
 		}
@@ -1429,7 +1429,7 @@ eq(nPlatforms(6), '6 platforms', 'en many');
 		"'/repositories?' + qs",                                          // level 1: server-side search, sort, pages
 		"repository: repo,",                                              // level 2: exact repository filter
 		"query.get('artifact')",                                          // deep links open one image
-		"'aria-expanded': 'false', 'aria-controls': detail.id",           // expanders
+		"expander.setAttribute('aria-controls', detail.id)",              // expanders
 		"location.replace(imageRepoHref(p.name, query.get('repo'), qs))", // old ?repo= links
 	} {
 		if !strings.Contains(src, want) {

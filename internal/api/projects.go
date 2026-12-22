@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"anchorage/internal/app"
 	"anchorage/internal/auth"
@@ -36,16 +37,54 @@ type projectView struct {
 
 // projectView builds the API representation of p. names maps group IDs to
 // names; when nil the group is looked up individually.
+type projectStats struct {
+	usage  int64
+	counts *store.ArtifactCounts
+}
+
 func (m *Module) projectView(r *http.Request, p *store.Project, role store.Role, names ...map[int64]string) (*projectView, error) {
-	usage, err := m.d.Store.QuotaUsage(r.Context(), p.ID)
+	load := func() (projectStats, error) {
+		usage, err := m.d.Store.QuotaUsage(r.Context(), p.ID)
+		if err != nil {
+			return projectStats{}, err
+		}
+		counts, err := m.d.Store.CountArtifacts(r.Context(), p.ID)
+		return projectStats{usage, counts}, err
+	}
+	var stats projectStats
+	var err error
+	revision := m.d.Store.PackageRevision()
+	summary := r.Method == http.MethodGet && r.URL.Query().Get("summary") == "1" && projectAggTTL > 0
+	if summary {
+		if agg, fresh := m.agg.cached(); fresh && agg.counts[p.ID] != nil {
+			stats = projectStats{agg.usage[p.ID], agg.counts[p.ID]}
+		} else {
+			m.agg.mu.Lock()
+			recent := m.agg.recent
+			m.agg.mu.Unlock()
+			if recent.id == p.ID && recent.revision == revision && time.Now().Before(recent.expires) {
+				stats = recent.stats
+			}
+		}
+	}
+	if r.Method != http.MethodGet {
+		stats, err = load()
+	} else if stats.counts == nil {
+		started := time.Now()
+		stats, err = sharedRead(r.Context(), &m.projectStats, fmt.Sprintf("%d:%d", p.ID, revision), load)
+		if summary && err == nil {
+			m.agg.mu.Lock()
+			m.agg.recent.id = p.ID
+			m.agg.recent.revision = revision
+			m.agg.recent.stats = stats
+			m.agg.recent.expires = started.Add(projectAggTTL)
+			m.agg.mu.Unlock()
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	counts, err := m.d.Store.CountArtifacts(r.Context(), p.ID)
-	if err != nil {
-		return nil, err
-	}
-	v := m.projectViewFrom(r, p, role, usage, counts, names...)
+	v := m.projectViewFrom(r, p, role, stats.usage, stats.counts, names...)
 	// Single-project callers may pass no names map: look the group up.
 	if p.GroupID != nil && v.GroupName == "" && (len(names) == 0 || names[0] == nil) {
 		if g, err := m.d.Store.GetGroup(r.Context(), *p.GroupID); err == nil {

@@ -513,11 +513,14 @@ func (s *Store) DockerProjectUsage(ctx context.Context, projectID int64, uploads
 		  SELECT digest, CAST(COALESCE(json_extract(metadata,'$.manifest_size'), 0) AS INTEGER)
 		    FROM artifacts WHERE project_id=?1 AND format=?2
 		  UNION ALL
-		  SELECT json_extract(l.value,'$.digest'),
-		         CAST(COALESCE((SELECT MAX(b.size) FROM docker_blob_links b WHERE b.digest=json_extract(l.value,'$.digest')),
-		                       json_extract(l.value,'$.size'), 0) AS INTEGER)
-		    FROM artifacts a, json_each(a.metadata,'$.layers') l
-		    WHERE a.project_id=?1 AND a.format=?2 AND json_type(l.value,'$.urls') IS NULL
+		  SELECT digest, COALESCE((SELECT MAX(b.size) FROM docker_blob_links b WHERE b.digest=layers.digest), layers.size)
+		    FROM (
+		      SELECT json_extract(l.value,'$.digest') AS digest,
+		             MAX(CAST(COALESCE(json_extract(l.value,'$.size'), 0) AS INTEGER)) AS size
+		        FROM artifacts a, jsonb_each(a.metadata,'$.layers') l
+		       WHERE a.project_id=?1 AND a.format=?2 AND json_type(l.value,'$.urls') IS NULL
+		       GROUP BY json_extract(l.value,'$.digest')
+		    ) layers
 		)
 		SELECT COALESCE(SUM(sz), 0) FROM (SELECT MAX(size) AS sz FROM refs WHERE digest IS NOT NULL GROUP BY digest)`
 	err := s.DB.QueryRowContext(ctx, q, projectID, FormatDocker).Scan(&blobs)
@@ -702,17 +705,24 @@ func IsDockerNonImage(a *Artifact) bool {
 	return false
 }
 
+const postgresManifestEntries = `anchorage_json_array(
+ CASE WHEN strpos(p.metadata, '"manifests"') > 0 OR strpos(p.metadata, chr(92)) > 0 THEN p.metadata END, 'manifests')`
+
 // dockerStandaloneSQL is an SQL condition on an (unqualified) docker
 // artifacts row: it is not an auxiliary manifest (see IsDockerAuxiliary).
 func dockerStandaloneSQL(d dialect) string {
 	return d.pick(`COALESCE(json_extract(metadata, '$.subject'), '') = ''
 	  AND json_extract(metadata, '$.annotations."`+DockerRefTypeAnnotation+`"') IS NULL
 	  AND NOT (COALESCE(json_extract(metadata, '$.os'), '') = 'unknown' AND COALESCE(json_extract(metadata, '$.architecture'), '') = 'unknown')
-	  AND NOT EXISTS (SELECT 1 FROM json_each(metadata, '$.layers') l WHERE json_extract(l.value, '$.mediaType') = '`+MediaTypeInToto+`')`,
-		`COALESCE(metadata::jsonb ->> 'subject', '') = ''
-	  AND (metadata::jsonb -> 'annotations' ->> '`+DockerRefTypeAnnotation+`') IS NULL
-	  AND NOT (COALESCE(metadata::jsonb ->> 'os', '') = 'unknown' AND COALESCE(metadata::jsonb ->> 'architecture', '') = 'unknown')
-	  AND NOT EXISTS (SELECT 1 FROM anchorage_json_array(metadata, 'layers') l WHERE l ->> 'mediaType' = '`+MediaTypeInToto+`')`)
+	  AND NOT EXISTS (SELECT 1 FROM jsonb_each(metadata, '$.layers') l WHERE json_extract(l.value, '$.mediaType') = '`+MediaTypeInToto+`')`,
+		`(CASE WHEN strpos(metadata, chr(92)) = 0 AND strpos(metadata, '"subject"') = 0
+         AND strpos(metadata, '"annotations"') = 0 AND strpos(metadata, '"unknown"') = 0
+         AND strpos(metadata, '"`+MediaTypeInToto+`"') = 0 THEN TRUE ELSE EXISTS (
+        SELECT 1 FROM (SELECT metadata::jsonb AS doc OFFSET 0) parsed
+        WHERE COALESCE(doc ->> 'subject', '') = ''
+	  AND (doc -> 'annotations' ->> '`+DockerRefTypeAnnotation+`') IS NULL
+	  AND NOT (COALESCE(doc ->> 'os', '') = 'unknown' AND COALESCE(doc ->> 'architecture', '') = 'unknown')
+	  AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(doc -> 'layers') = 'array' THEN doc -> 'layers' END) l WHERE l ->> 'mediaType' = '`+MediaTypeInToto+`')) END)`)
 }
 
 // dockerTopLevelSQL is an SQL condition on an (unqualified) artifacts row:
@@ -721,22 +731,26 @@ func dockerStandaloneSQL(d dialect) string {
 // the same repository (tagged or not: the index stands for its platforms).
 // The child digests are collected once per query (an uncorrelated NOT IN),
 // limited to projectID when it is not 0.
-func dockerTopLevelSQL(d dialect, projectID int64) (string, []any) {
+func dockerTopLevelSQL(d dialect, projectID int64, name string) (string, []any) {
 	var args []any
 	scope := ""
 	if projectID != 0 {
 		scope = ` AND p.project_id = ?`
 		args = append(args, projectID)
 	}
+	if name != "" {
+		scope += " AND p.name = ?"
+		args = append(args, name)
+	}
 	return dockerTopLevelScopedSQL(d, scope), args
 }
 
 func dockerTopLevelScopedSQL(d dialect, scope string) string {
 	kids := d.pick(`SELECT p.project_id, p.name, json_extract(pm.value, '$.digest')
-	    FROM artifacts p, json_each(p.metadata, '$.manifests') pm
+	    FROM artifacts p, jsonb_each(p.metadata, '$.manifests') pm
 	   WHERE p.format = 'docker'`+scope+` AND json_extract(pm.value, '$.digest') IS NOT NULL`,
 		`SELECT p.project_id, p.name, pm ->> 'digest'
-	    FROM artifacts p, anchorage_json_array(p.metadata, 'manifests') pm
+	    FROM artifacts p, `+postgresManifestEntries+` pm
 	   WHERE p.format = 'docker'`+scope+` AND pm ->> 'digest' IS NOT NULL`)
 	return `(format <> 'docker' OR (` + dockerStandaloneSQL(d) + `
 	  AND (project_id, name, digest) NOT IN (` + kids + `)))`
@@ -818,17 +832,20 @@ func (s *Store) DockerIndexTotals(ctx context.Context, ids []int64) (sizes map[i
 		args[i] = id
 	}
 	q := s.dialect.pick(`SELECT p.id, COALESCE(SUM(c.size), 0), COUNT(c.id)
-	  FROM artifacts p JOIN json_each(p.metadata, '$.manifests') pm
-	  JOIN artifacts c ON c.project_id = p.project_id AND c.format = 'docker' AND c.name = p.name
+	  FROM artifacts p CROSS JOIN jsonb_each(p.metadata, '$.manifests') pm
+	  CROSS JOIN artifacts c ON c.project_id = p.project_id AND c.format = 'docker' AND c.name = p.name
 	                  AND c.version = json_extract(pm.value, '$.digest')
 	 WHERE p.id IN (`+scanPlaceholders(len(ids))+`) AND p.format = 'docker'
 	   AND COALESCE(json_extract(pm.value, '$.annotations."`+DockerRefTypeAnnotation+`"'), '') <> '`+DockerAttestationRefType+`'
 	   AND NOT (COALESCE(json_extract(pm.value, '$.platform.os'), '') = 'unknown' AND COALESCE(json_extract(pm.value, '$.platform.architecture'), '') = 'unknown')
 	 GROUP BY p.id`,
 		`SELECT p.id, CAST(COALESCE(SUM(c.size), 0) AS BIGINT), COUNT(c.id)
-	  FROM artifacts p CROSS JOIN LATERAL anchorage_json_array(p.metadata, 'manifests') pm
-	  JOIN artifacts c ON c.project_id = p.project_id AND c.format = 'docker' AND c.name = p.name
-	                  AND c.version = pm ->> 'digest'
+	  FROM artifacts p CROSS JOIN LATERAL `+postgresManifestEntries+` pm
+	  CROSS JOIN LATERAL (
+        SELECT id, size FROM artifacts
+        WHERE project_id = p.project_id AND format = 'docker' AND name = p.name
+          AND version = pm ->> 'digest' OFFSET 0
+      ) c
 	 WHERE p.id IN (`+scanPlaceholders(len(ids))+`) AND p.format = 'docker'
 	   AND COALESCE(pm -> 'annotations' ->> '`+DockerRefTypeAnnotation+`', '') <> '`+DockerAttestationRefType+`'
 	   AND NOT (COALESCE(pm -> 'platform' ->> 'os', '') = 'unknown' AND COALESCE(pm -> 'platform' ->> 'architecture', '') = 'unknown')

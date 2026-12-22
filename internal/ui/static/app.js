@@ -384,10 +384,14 @@ function fmtDate(s) {
   }
   return dateFormatters.get(locale).format(d);
 }
+const dayFormatters = new Map();
 function fmtDay(s) {
   if (!s) return '—';
   const d = new Date(s);
-  return isNaN(d) ? String(s) : d.toLocaleDateString(uiLocale());
+  if (isNaN(d)) return String(s);
+  const locale = uiLocale();
+  if (!dayFormatters.has(locale)) dayFormatters.set(locale, new Intl.DateTimeFormat(locale));
+  return dayFormatters.get(locale).format(d);
 }
 function shortDigest(s) {
   s = String(s || '');
@@ -655,10 +659,12 @@ async function request(method, path, body, accept) {
        initialSession.epoch !== lsGet(AUTH_EPOCH_KEY, null))) clearInitialSession();
   if (typeof initialSession !== 'undefined' && initialSession?.requests.has(path)) {
     const session = initialSession;
+    const generation = sessionGeneration;
     const pending = session.requests.get(path);
     initialSession.requests.delete(path);
     const response = await pending;
-    if (initialSession === session && session.epoch === lsGet(AUTH_EPOCH_KEY, null)) {
+    if ((initialSession === session || session.rendered) && !state.auth && generation === sessionGeneration &&
+        session.epoch === lsGet(AUTH_EPOCH_KEY, null) && performance.now() - session.started <= pageTTL) {
       if (!response) throw new ApiError(0, t(NET_TEXT));
       return response;
     }
@@ -699,7 +705,8 @@ async function apiRaw(method, path, body) {
   }
   const resp = await request(method, path, body);
   let text = '';
-  try { text = await resp.text(); } catch (e) { throw new ApiError(0, t(NET_TEXT)); }
+  try { text = await (initial?.bodies?.get(resp) ?? resp.text()); } catch (e) { throw new ApiError(0, t(NET_TEXT)); }
+  if (text === null) throw new ApiError(0, t(NET_TEXT));
   let data = null;
   if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
   const hidden = resp.status === 404 && path.startsWith('/api/v1/projects/');
@@ -1162,12 +1169,11 @@ async function loadDocs(force, ctx) {
   return state.docs;
 }
 
-async function loadSession(scriptsReady) {
+async function loadSession() {
   const generation = sessionGeneration;
   const [sys, user] = await Promise.allSettled([
     api('GET', '/api/v1/systeminfo'),
     state.me ? null : api('GET', '/api/v1/me'),
-    scriptsReady,
   ]);
   if (generation !== sessionGeneration) return;
   state.sys = sys.status === 'fulfilled' ? sys.value : null;
@@ -1796,7 +1802,10 @@ function confirmDialog(title, text, okLabel, danger) {
 // ---------- page scaffolding & states ----------
 
 let renderSeq = 0;
+let overviewObserver;
 function makeCtx() {
+  overviewObserver?.disconnect();
+  overviewObserver = null;
   const seq = ++renderSeq;
   return {
     alive: () => seq === renderSeq,
@@ -2052,8 +2061,10 @@ async function route() {
   let projectName = null;
   if (pm) { try { projectName = decodeURIComponent(pm[1]); } catch (e) { projectName = pm[1]; } }
   state.route = { path, query, anchor, projectName };
-  renderSidebar();
-  if (path !== lastPath && !anchor) window.scrollTo(0, 0);
+  const sameCatalog = path.match(/^\/packages\/(php|go|python|node|terraform)(?:\/|$)/);
+  const firstOverview = lastPath === null && path === '/' && typeof initialSession !== 'undefined' && initialSession?.embedded;
+  if (!firstOverview && (!sameCatalog || !(lastPath === '/packages/' + sameCatalog[1] || lastPath?.startsWith('/packages/' + sameCatalog[1] + '/')))) renderSidebar();
+  if (!firstOverview && path !== lastPath && !anchor) window.scrollTo(0, 0);
   // A modal dialog belongs to the page that opened it: Back / a link inside
   // it must not leave it floating over the next page.
   if (path !== lastPath) document.querySelectorAll('dialog[open]').forEach((d) => d.close());
@@ -2288,10 +2299,57 @@ function sectionHead(title, sub, actions) {
     h('span', { class: 'spacer' }), actions && actions.length ? actions : null);
 }
 
-function projectCard(p) {
-  const card = h('a', { class: 'card', href: '#/projects/' + encodeURIComponent(p.name) },
-    h('div', { class: 'card-title' }, h('span', { class: 'name' }, p.name)),
-    p.description ? h('p', { class: 'desc' }, p.description) : null);
+const pendingCards = new WeakMap();
+
+function focusProjectCard() {
+  finishProjectCard(this);
+}
+
+function finishProjectCard(card) {
+  const p = pendingCards.get(card);
+  if (!p) return;
+  pendingCards.delete(card);
+  overviewObserver?.unobserve(card);
+  card.removeEventListener('focus', focusProjectCard);
+  renderProjectTitle(card, p);
+  completeProjectCard(card, p);
+}
+
+function renderProjectTitle(card, p) {
+  const title = h('div', { class: 'card-title' }, h('span', { class: 'name' }, p.name));
+  if (card.firstChild) card.firstChild.replaceWith(title);
+  else card.append(title);
+}
+
+function observeProjectCards(element) {
+  if (!overviewObserver) {
+    overviewObserver = new IntersectionObserver((entries, observer) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting || !target.isConnected || observer !== overviewObserver) continue;
+        if (target.classList.contains('grid')) {
+          observer.unobserve(target);
+          for (const card of target.children) finishProjectCard(card);
+        } else finishProjectCard(target);
+      }
+    }, { rootMargin: '480px' });
+  }
+  overviewObserver.observe(element);
+}
+
+function projectCard(p, deferred, existing) {
+  const card = existing || h('a', { class: 'card', href: '#/projects/' + encodeURIComponent(p.name) });
+  if (deferred === true && typeof IntersectionObserver !== 'undefined') {
+    if (!card.firstChild) card.textContent = p.name;
+    card.removeAttribute('data-summary');
+    if (p.description) card.append(h('p', { class: 'desc' }, p.description));
+    pendingCards.set(card, p);
+    card.addEventListener('focus', focusProjectCard);
+    if (!existing) observeProjectCards(card);
+    return card;
+  }
+  card.removeAttribute('data-summary');
+  renderProjectTitle(card, p);
+  if (p.description) card.append(h('p', { class: 'desc' }, p.description));
   return completeProjectCard(card, p);
 }
 
@@ -2314,10 +2372,12 @@ function completeProjectCard(card, p) {
 function earlyServiceSection(root, blocks) {
   if (!root.isConnected || !blocks.length) return null;
   const section = root.lastElementChild;
-  const grids = section.querySelectorAll('.grid');
+  const grids = section.querySelectorAll('.grid-stack');
+  const cards = [];
   if (grids.length !== blocks.length) return null;
   for (const [i, block] of blocks.entries()) {
-    const links = grids[i].children;
+    const links = grids[i].querySelectorAll('a.card');
+    cards.push(links);
     if (links.length !== block.projects.length) return null;
     for (const [j, p] of block.projects.entries()) {
       const link = links[j];
@@ -2325,7 +2385,7 @@ function earlyServiceSection(root, blocks) {
           (!link.hasAttribute('data-summary') && (link.querySelector('.desc')?.textContent || '') !== (p.description || ''))) return null;
     }
   }
-  return section;
+  return { section, cards };
 }
 
 // ---------- overview statistics (GET /api/v1/stats/overview) ----------
@@ -2689,7 +2749,7 @@ async function viewOverview(ctx) {
   const cold = generation === 0 && state.projects === null;
   const projects = loadProjectNav(ctx, false, cached => {
     if (!ctx.alive() || !cached.length) return;
-    const grid = h('div', { class: 'grid' }, cached.filter(p => kindOf(p) === 'service').map(projectCard));
+    const grid = h('div', { class: 'grid' }, cached.filter(p => kindOf(p) === 'service').map((p, i) => projectCard(p, i >= 16)));
     ctx.render(pageHead({ title: t('Обзор') }), grid);
     return grid;
   }, grid => {
@@ -2749,7 +2809,7 @@ async function viewOverview(ctx) {
   const svcSub = serviceCount + ' ' + plural(serviceCount, 'проект', 'проекта', 'проектов') +
     (hasGroups ? t(' в ') + blocks.filter((b) => b.group).length + ' ' + plural(blocks.filter((b) => b.group).length, 'группе', 'группах', 'группах') : '');
   const existing = early && earlyServiceSection(early, blocks);
-  const svc = existing || h('section', { class: 'ov-section', 'aria-labelledby': 'ov-svc' });
+  const svc = existing?.section || h('section', { class: 'ov-section', 'aria-labelledby': 'ov-svc' });
   const svcHead = sectionHead(t('Проекты сервисов'), serviceCount ? svcSub : null,
     canCreate ? [h('a', { class: 'btn sm', href: '#/new-project' }, t('+ Проект сервиса'))] : null);
   svcHead.firstChild.id = 'ov-svc';
@@ -2777,14 +2837,19 @@ async function viewOverview(ctx) {
       const grid = wrap.lastElementChild;
       if (wrap.firstElementChild !== grid) wrap.firstElementChild.remove();
       if (groupHead) wrap.prepend(groupHead);
+      const links = existing.cards[i];
+      const pages = new Set();
       b.projects.forEach((p, index) => {
-        const card = grid.children[index];
-        if (card.hasAttribute('data-summary')) card.replaceWith(projectCard(p));
-        else if (!early.hasAttribute('data-rendered')) completeProjectCard(card, p);
+        const card = links[index];
+        if (card.hasAttribute('data-summary')) {
+          projectCard(p, i !== 0 || index >= 24, card);
+          if (pendingCards.has(card)) pages.add(card.parentElement);
+        } else if (!early.hasAttribute('data-rendered')) completeProjectCard(card, p);
       });
+      for (const page of pages) observeProjectCards(page);
     } else {
       svc.append(h('div', { class: 'group-block', id: 'grp-' + b.key, role: 'group', 'aria-label': title }, groupHead,
-        h('div', { class: 'grid' }, b.projects.map(p => cards?.get('#/projects/' + encodeURIComponent(p.name)) || projectCard(p)))));
+        h('div', { class: 'grid' }, b.projects.map((p, j) => cards?.get('#/projects/' + encodeURIComponent(p.name)) || projectCard(p, j >= 16)))));
     }
   }
 
@@ -3139,6 +3204,16 @@ function projectCrumbs(p, name) {
 // repository, under the project's «Образы» tab.
 function viewImageRepo(ctx, name, repo) { return viewProject(ctx, name, 'images', repo); }
 
+async function projectPage(name, selected, current) {
+  const path = '/api/v1/projects/' + encodeURIComponent(name);
+  if (selected && !['images', 'packages', 'members', 'robots', 'howto'].includes(selected)) return api('GET', path);
+  const p = await api('GET', path + '?summary=1');
+  if (current() && selected === 'packages' && kindOf(p) === 'service' && !countOf(p, 'packages')) {
+    return api('GET', path);
+  }
+  return p;
+}
+
 async function viewProject(ctx, name, tab, repo) {
   const generation = sessionGeneration;
   const current = () => generation === sessionGeneration && ctx.alive();
@@ -3156,7 +3231,7 @@ async function viewProject(ctx, name, tab, repo) {
   }
   let p;
   try {
-    const project = api('GET', '/api/v1/projects/' + encodeURIComponent(name));
+    const project = projectPage(name, tab || rememberedTab(name), current);
     ctx.render(pageHead({ title: name, crumbs: projectCrumbs(null, name) }), loading());
     p = await project;
   } catch (e) {
@@ -3624,7 +3699,7 @@ async function tabImageRepo(p, body, repo) {
     clearTimeout(timer);
     const current = ++request;
     clear(list).append(loading(t('Загрузка образов…')));
-    const qs = new URLSearchParams({ category: 'images', format: 'docker', repository: repo, page: String(page), page_size: String(REPO_IMAGES_PAGE_SIZE) });
+    const qs = new URLSearchParams({ category: 'images', format: 'docker', repository: repo, summary: '1', page: String(page), page_size: String(REPO_IMAGES_PAGE_SIZE) });
     if (tagQ.value.trim()) qs.set('tag', tagQ.value.trim());
     if (onlyTagged.checked) qs.set('tagged', '1');
     let res;
@@ -3684,25 +3759,30 @@ function imageTable(items, reload, p) {
 }
 
 function imageRows(a, reload, p, cols) {
-  const detail = h('tr', { class: 'detail hidden' }, h('td', { colspan: cols.length + 1, class: 'detail-cell' }));
-  detail.id = 'image-detail-' + a.id + '-' + (++artifactRowSeq);
+  let detail;
   const tags = Array.isArray(a.tags) ? a.tags : [];
   const ref = a.name + (tags.length ? ':' + tags[0] : '@' + shortDigest(a.version));
   const chev = h('span', { class: 'chev', 'aria-hidden': 'true' }, '▸');
   const expander = h('button', {
-    type: 'button', class: 'link expander', 'aria-expanded': 'false', 'aria-controls': detail.id,
+    type: 'button', class: 'link expander', 'aria-expanded': 'false',
     'aria-label': t('Подробнее об образе {ref}', { ref }), 'data-id': String(a.id), 'data-version': a.version,
   }, chev, h('span', { class: 'chips tags' }, tags.length ? tags.map((tg) => badge(tg, 'tag')) : badge(t('без тега'), 'untagged')));
-  const toggle = async () => {
-    const open = !detail.classList.contains('hidden');
+  const toggle = async (refresh = false) => {
+    if (!detail) {
+      detail = h('tr', { class: 'detail hidden', id: 'image-detail-' + a.id + '-' + (++artifactRowSeq) },
+        h('td', { colspan: cols.length + 1, class: 'detail-cell' }));
+      row.after(detail);
+      expander.setAttribute('aria-controls', detail.id);
+    }
+    const open = !refresh && !detail.classList.contains('hidden');
     detail.classList.toggle('hidden', open);
     expander.setAttribute('aria-expanded', open ? 'false' : 'true');
     chev.textContent = open ? '▸' : '▾';
     if (!open) await renderArtifactDetail(a, detail.firstChild, p);
   };
-  expander.addEventListener('click', toggle);
+  expander.addEventListener('click', () => toggle());
   const openVulns = async () => {
-    if (detail.classList.contains('hidden')) await toggle();
+    if (!detail || detail.classList.contains('hidden')) await toggle();
     const hd = detail.querySelector('.vuln-h');
     if (hd) { hd.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' }); hd.focus({ preventScroll: true }); }
   };
@@ -3712,7 +3792,7 @@ function imageRows(a, reload, p, cols) {
     type: 'button', class: 'sm', 'aria-label': t('Сканировать {name}', { name: ref }),
     onclick: async () => {
       const r = await attempt(() => api('POST', '/api/v1/artifacts/' + a.id + '/scan'), t('Сканирование запущено'));
-      if (r !== undefined) { detail.classList.add('hidden'); setTimeout(toggle, 1500); }
+      if (r !== undefined) setTimeout(() => { if (row.isConnected) toggle(true); }, 1500);
     },
   }, t('Сканировать'));
   const delBtn = h('button', {
@@ -3741,7 +3821,7 @@ function imageRows(a, reload, p, cols) {
     h('td', { class: 'cve-cell wrap', 'data-label': cols[4] }, h('div', { class: 'cve-line' }, cves, a.scan ? maxScore(a.scan) : null)),
     h('td', { class: 'meta', 'data-label': cols[5] }, h('div', {}, fmtDate(a.updated_at)), pushedBy(a.pushed_by)),
     h('td', { class: 'actions' }, state.me ? scanBtn : null, state.me ? delBtn : null));
-  return [row, detail];
+  return [row];
 }
 
 // sortArtifacts returns a sorted copy; ties keep a stable order by id.
@@ -5085,7 +5165,7 @@ function pkgRowsTable(eco, items) {
     const u = pkgUses(it.used_by);
     const used = u.projects.length + u.images.length;
     const repos = Array.isArray(it.repositories) ? it.repositories.map(String) : [];
-    const versions = pkgOlder(it).total + (lv ? 1 : 0);
+    const versions = it.older?.length ? pkgOlder(it).total + (lv ? 1 : 0) : Math.max(Number(it.versions_count) || 0, lv ? 1 : 0);
     const pre = pkgPrerelease(it);
     return h('tr', { class: si.vulnerable ? 'vuln-row' : null },
       h('td', { class: 'pkg-row-name' }, h('a', { href, 'aria-label': si.vulnerable ? it.name + t(', уязвим') : null }, it.name), fwBadges(it).length ? [' ', fwBadges(it)] : null,
@@ -5151,7 +5231,7 @@ async function refreshEcosystems(ctx) {
 }
 
 function repoGrid(repos, canCreate) {
-  if (repos.length) return h('div', { class: 'grid' }, repos.map(projectCard));
+  if (repos.length) return h('div', { class: 'grid' }, repos.map(p => projectCard(p)));
   return stateBox({
     title: t('Репозиториев пакетов пока нет'),
     text: t('Репозиторий пакетов хранит общие пакеты PHP, Go, Python и Node.js. Видимость «Внутренний» открывает их всем сотрудникам без отдельного членства.'),
@@ -5401,13 +5481,15 @@ async function viewPackage(ctx, id, name) {
   out.push(packageWatchBlock(known, String(item.name || name), item));
 
   out.push(sectionHead(t('Версии'), null, null));
-  const projects = new Map((state.projects || []).map(p => [p.name, p]));
+  const packageName = String(item.name || name);
+  const repositories = item.repositories;
+  const usage = item.used_by;
   const wantV = state.route.query.get('v');
   let focusRow = null;
   const start = wantV ? versions.findIndex(v => String(v.version) === wantV) : 0;
   const rows = pagedRows(versions, (v, i) => {
     const vv = String(v.version);
-    const proj = projects.get(v.project) || null;
+
     let detail;
     const btn = h('button', { type: 'button', class: 'sm', 'aria-expanded': 'false' }, t('Как установить'));
     let filled = false;
@@ -5423,7 +5505,8 @@ async function viewPackage(ctx, id, name) {
       if (!open || filled) return;
       filled = true;
       const cell = detail.firstChild;
-      const a = { format: known.format, project: String(v.project || ''), name: String(item.name || name), version: vv };
+      const proj = state.projects?.find(p => p.name === v.project) || null;
+      const a = { format: known.format, project: String(v.project || ''), name: packageName, version: vv };
       if (v.artifact_id !== undefined && v.artifact_id !== null) {
         // The artifact detail: install commands, files and the vulnerability list.
         await renderArtifactDetail(Object.assign({ id: encodeURIComponent(String(v.artifact_id)) }, a), cell, proj);
@@ -5432,7 +5515,7 @@ async function viewPackage(ctx, id, name) {
         append(cell, proj && proj.public ? null : h('p', { class: 'hint' }, t('Вместо ПАРОЛЬ подставьте пароль или секрет робота с правом pull.')),
           snips.map((s) => (s.error ? h('p', { class: 'inline-error' }, s.label + ': ' + s.error) : codeBlock(s.text, s.label))));
       }
-      cell.append(h('div', { class: 'detail-use' }, usageBlock({ used_by: v.used_by || {}, repositories: item.repositories })));
+      cell.append(h('div', { class: 'detail-use' }, usageBlock({ used_by: v.used_by || {}, repositories })));
     };
     btn.addEventListener('click', toggle);
     const openVulns = async () => {
@@ -5441,7 +5524,7 @@ async function viewPackage(ctx, id, name) {
       if (hd) { hd.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' }); hd.focus({ preventScroll: true }); }
     };
     const vu = v.used_by ? pkgUses(v.used_by) : null;
-    const used = vu ? vu.images.length + vu.projects.length : pkgVersionUsers(item.used_by, vv, v.version_normalized);
+    const used = vu ? vu.images.length + vu.projects.length : pkgVersionUsers(usage, vv, v.version_normalized);
     const vsi = scanInfo(v.scan, i === 0 && vv === lv ? item.vulnerable : false);
     const cves = v.scan === undefined ? badge(vsi.label, 'scan ' + vsi.cls) : cveCircles(v.scan, { onOpen: openVulns });
     const row = h('tr', { class: vsi.vulnerable ? 'vuln-row' : null },
@@ -6555,12 +6638,12 @@ function sameOriginPath(url) {
 
 // ---------- boot ----------
 
-async function boot(scriptsReady) {
+async function boot() {
   const generation = sessionGeneration;
   state.auth = loadAuth();
-  const session = loadSession(scriptsReady);
+  const session = loadSession();
   setupShell();
-  syncLang();
+  if (typeof initialSession === 'undefined' || !initialSession?.embedded) syncLang();
   if (typeof initialSession === 'undefined' || (!initialSession?.bootstrap && !initialSession?.requests.has('/api/v1/projects'))) renderSidebar();
   // Follow sign-ins and logouts of other tabs (see bumpAuthEpoch).
   window.addEventListener('storage', (ev) => {
@@ -6590,19 +6673,9 @@ async function boot(scriptsReady) {
   try {
     await route();
   } finally {
+    if (typeof initialSession !== 'undefined' && initialSession && generation === sessionGeneration) initialSession.rendered = true;
     clearInitialSession();
   }
 }
 
-boot(new Promise(resolve => document.addEventListener('DOMContentLoaded', () => {
-  if (document.hidden || !document.documentElement.hasAttribute('data-show-overview') ||
-      performance.getEntriesByName('first-contentful-paint').length) {
-    resolve();
-    return;
-  }
-  const fallback = setTimeout(resolve, 50);
-  requestAnimationFrame(() => {
-    clearTimeout(fallback);
-    setTimeout(resolve, 0);
-  });
-}, { once: true })));
+boot();

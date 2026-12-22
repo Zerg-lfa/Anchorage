@@ -8,6 +8,10 @@ func init() {
 }
 
 func (s *Store) SearchArtifacts(ctx context.Context, ids []int64, f ArtifactFilter) ([]*Artifact, error) {
+	return s.SearchVisibleArtifacts(ctx, ids, f, false)
+}
+
+func (s *Store) SearchVisibleArtifacts(ctx context.Context, ids []int64, f ArtifactFilter, global bool) ([]*Artifact, error) {
 	if len(ids) == 0 || f.Limit <= 0 {
 		return nil, nil
 	}
@@ -25,7 +29,11 @@ func (s *Store) SearchArtifacts(ctx context.Context, ids []int64, f ArtifactFilt
 		args = append(args, params...)
 	}
 	order := s.dialect.pick("name", `name COLLATE "C"`)
-	q := `SELECT ` + artifactCols + ` FROM artifacts` + w + ` ORDER BY ` + order + `, updated_at DESC,
+	source := "artifacts"
+	if global && s.dialect != dialectPostgres && f.Format == "" && len(f.Formats) == 0 {
+		source += " INDEXED BY artifacts_search_name"
+	}
+	q := `SELECT ` + artifactCols + ` FROM ` + source + w + ` ORDER BY ` + order + `, updated_at DESC,
      (SELECT name FROM projects WHERE id=artifacts.project_id), created_at DESC, id DESC LIMIT ?`
 	return s.queryArtifacts(ctx, q, append(args, f.Limit)...)
 }

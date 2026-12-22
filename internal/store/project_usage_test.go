@@ -63,10 +63,23 @@ func TestBatchUsageAndCountsMatchPerProject(t *testing.T) {
 	pkg(b, FormatPyPI, "requests", "2.31.0", 11)
 	pkg(b, FormatPyPI, "second", "2.31.0", 17)
 	image(a, "another", "sha256:third", img)
+	image(a, "foreign", "sha256:foreign", `{"manifest_size":17,"layers":[{"digest":"sha256:external","size":8000,"urls":["https://example.org"]}]}`)
+	image(a, "empty", "sha256:empty", `{"manifest_size":15,"layers":null}`)
 
 	// Project C: empty.
 	c := mk("gamma")
 
+	ids, err := s.AllProjectIDs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[int64]bool{}
+	for _, id := range ids {
+		found[id] = true
+	}
+	if len(ids) != 3 || !found[a.ID] || !found[b.ID] || !found[c.ID] {
+		t.Fatalf("project ids: %v", ids)
+	}
 	usage, counts, err := s.ProjectUsageAndCounts(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -100,5 +113,36 @@ func TestBatchUsageAndCountsMatchPerProject(t *testing.T) {
 	// Sanity: project A actually has non-trivial usage (not a vacuous match).
 	if usage[a.ID] == 0 {
 		t.Fatal("alpha usage is 0; test did not seed usage")
+	}
+}
+
+func TestRefreshProjectTotals(t *testing.T) {
+	ctx := context.Background()
+	s, err := testDBOpener(t)()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	p := &Project{Name: "refresh"}
+	if err := s.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	first, _, snap, err := s.RefreshProjectTotals(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LinkDockerBlob(ctx, p.ID, "app", "sha256:abc", 123); err != nil {
+		t.Fatal(err)
+	}
+	second, _, same, err := s.RefreshProjectTotals(ctx, snap)
+	if err != nil || first[p.ID] != 0 || second[p.ID] != 123 || (s.dialect == dialectPostgres && (snap == nil || same != snap)) {
+		t.Fatalf("blob refresh %v %v %v", first, second, err)
+	}
+	if err := s.UpsertArtifact(ctx, &Artifact{ProjectID: p.ID, Format: FormatPyPI, Name: "test", Version: "1.0", Size: 10}); err != nil {
+		t.Fatal(err)
+	}
+	third, counts, _, err := s.RefreshProjectTotals(ctx, same)
+	if err != nil || third[p.ID] != 133 || second[p.ID] != 123 || counts[p.ID] == nil || counts[p.ID].Packages != 1 {
+		t.Fatalf("artifact refresh %v %v", third, err)
 	}
 }

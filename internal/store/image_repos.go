@@ -48,7 +48,7 @@ type RepositoryFilter struct {
 // repoTopSQL returns the top-level images of f as an SQL row source
 // (columns of artifacts) and its arguments.
 func (s *Store) repoTopSQL(f RepositoryFilter) (string, []any) {
-	top, targs := dockerTopLevelSQL(s.dialect, f.ProjectID)
+	top, targs := dockerTopLevelSQL(s.dialect, f.ProjectID, f.Name)
 	q := `SELECT id, name, version, size, updated_at, metadata FROM artifacts WHERE project_id = ? AND format = 'docker' AND ` + top
 	args := append([]any{f.ProjectID}, targs...)
 	if f.Name != "" {
@@ -66,27 +66,36 @@ func (s *Store) repoTopSQL(f RepositoryFilter) (string, []any) {
 func (s *Store) CountImageRepositories(ctx context.Context, f RepositoryFilter) (int64, error) {
 	top, args := s.repoTopSQL(f)
 	var n int64
-	err := s.DB.QueryRowContext(ctx, `SELECT COUNT(DISTINCT name) FROM (`+top+`) t`, args...).Scan(&n)
+	err := s.projectReader().QueryRowContext(ctx, `SELECT COUNT(DISTINCT name) FROM (`+top+`) t`, args...).Scan(&n)
 	return n, err
 }
 
 // ListImageRepositories returns one page of the repositories matching f in
 // a single aggregated query.
 func (s *Store) ListImageRepositories(ctx context.Context, f RepositoryFilter) ([]*ImageRepository, error) {
+	repos, _, err := s.ImageRepositoryPage(ctx, f)
+	return repos, err
+}
+
+func (s *Store) ImageRepositoryPage(ctx context.Context, f RepositoryFilter) ([]*ImageRepository, int64, error) {
+	var count int64
 	top, args := s.repoTopSQL(f)
 	// kids: summed size of the stored platform manifests of each index
 	// (attestation entries excluded), as DockerIndexTotals.
 	kids := s.dialect.pick(`SELECT p.id, SUM(c.size) AS ks
-	    FROM tl p JOIN json_each(p.metadata, '$.manifests') pm
-	    JOIN artifacts c ON c.project_id = ? AND c.format = 'docker' AND c.name = p.name
+	    FROM tl p CROSS JOIN jsonb_each(p.metadata, '$.manifests') pm
+	    CROSS JOIN artifacts c ON c.project_id = ? AND c.format = 'docker' AND c.name = p.name
 	                    AND c.version = json_extract(pm.value, '$.digest')
 	   WHERE COALESCE(json_extract(pm.value, '$.annotations."`+DockerRefTypeAnnotation+`"'), '') <> '`+DockerAttestationRefType+`'
 	     AND NOT (COALESCE(json_extract(pm.value, '$.platform.os'), '') = 'unknown' AND COALESCE(json_extract(pm.value, '$.platform.architecture'), '') = 'unknown')
 	   GROUP BY p.id`,
 		`SELECT p.id, CAST(SUM(c.size) AS BIGINT) AS ks
-	    FROM tl p CROSS JOIN LATERAL anchorage_json_array(p.metadata, 'manifests') pm
-	    JOIN artifacts c ON c.project_id = ? AND c.format = 'docker' AND c.name = p.name
-	                    AND c.version = pm ->> 'digest'
+	    FROM tl p CROSS JOIN LATERAL `+postgresManifestEntries+` pm
+	    CROSS JOIN LATERAL (
+          SELECT size FROM artifacts
+          WHERE project_id = ? AND format = 'docker' AND name = p.name
+            AND version = pm ->> 'digest' OFFSET 0
+        ) c
 	   WHERE COALESCE(pm -> 'annotations' ->> '`+DockerRefTypeAnnotation+`', '') <> '`+DockerAttestationRefType+`'
 	     AND NOT (COALESCE(pm -> 'platform' ->> 'os', '') = 'unknown' AND COALESCE(pm -> 'platform' ->> 'architecture', '') = 'unknown')
 	   GROUP BY p.id`)
@@ -115,7 +124,7 @@ repos AS (
          MAX(score) AS ms
     FROM ranked GROUP BY name
 )
-SELECT r.name, r.n, ` + s.dialect.pick(`r.sz`, `CAST(r.sz AS BIGINT)`) + `, COALESCE(tc.n, 0), r.ms,
+SELECT COUNT(*) OVER (), r.name, r.n, ` + s.dialect.pick(`r.sz`, `CAST(r.sz AS BIGINT)`) + `, COALESCE(tc.n, 0), r.ms,
        la.updated_at, la.pushed_by, lt.id, lt.version
   FROM repos r
   JOIN artifacts la ON la.id = r.any_id
@@ -126,18 +135,24 @@ SELECT r.name, r.n, ` + s.dialect.pick(`r.sz`, `CAST(r.sz AS BIGINT)`) + `, COAL
 		q += ` LIMIT ? OFFSET ?`
 		args = append(args, f.Limit, f.Offset)
 	}
-	rows, err := s.DB.QueryContext(ctx, q, args...)
+	rows, err := s.projectReader().QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	out := []*ImageRepository{}
 	for rows.Next() {
 		r := &ImageRepository{}
-		if err := rows.Scan(&r.Name, &r.ArtifactCount, &r.Size, &r.TagCount, &r.MaxScore, &r.UpdatedAt, &r.PushedBy, &r.LatestID, &r.LatestDigest); err != nil {
-			return nil, err
+		if err := rows.Scan(&count, &r.Name, &r.ArtifactCount, &r.Size, &r.TagCount, &r.MaxScore, &r.UpdatedAt, &r.PushedBy, &r.LatestID, &r.LatestDigest); err != nil {
+			return nil, 0, err
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(out) == 0 && f.Offset > 0 && f.Limit > 0 {
+		count, err = s.CountImageRepositories(ctx, f)
+	}
+	return out, count, err
 }

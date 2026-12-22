@@ -8,7 +8,7 @@
 **PHP (Composer)**, **Go (GOPROXY)**, **Python (PyPI)**, **Node.js (npm, включая Vue)**, **Terraform (модули)** — метаданные в SQLite
 или PostgreSQL, содержимое в файловой системе, **S3** (AWS, MinIO, Yandex Object Storage, K2 и др.), SMB или NFS.
 
-Текущая версия — **v0.12.0**. Что нового — [CHANGELOG.md](CHANGELOG.md); обзор для менеджеров и инженеров —
+Текущая версия — **v0.13.0**. Что нового — [CHANGELOG.md](CHANGELOG.md); обзор для менеджеров и инженеров —
 [docs/ABOUT.md](docs/ABOUT.md).
 
 ## Интерфейс
@@ -152,6 +152,8 @@ docker compose up -d --build --no-deps anchorage   # только Anchorage + в
 [docs/STORAGE.md](docs/STORAGE.md#база-метаданных-sqlite-или-postgresql) ([en](docs/en/STORAGE.md#metadata-database-sqlite-or-postgresql)).
 
 Лимит подключений к PostgreSQL на одну реплику задаётся через `database.max_open_conns` или `ANCHORAGE_DB_MAX_OPEN_CONNS`. Ноль или отсутствие настройки сохраняет лимит 25. Учитывайте число реплик и оставляйте запас для фоновых задач и администрирования.
+
+В `docker-compose.postgres.yml` для соединений Anchorage отключена JIT-компиляция PostgreSQL, чтобы сократить задержку коротких запросов к крупным проектам. При прямом подключении к внешней БД можно добавить `&jit=off` к URL из примера или `jit=off` к строке формата `key=value`. Если используется прокси, проверьте поддержку этого параметра. Для возврата к настройкам сервера удалите параметр и пересоздайте подключения.
 
 Образ `minio/minio` больше не публикуется на Docker Hub, поэтому локальный S3 в compose — SeaweedFS
 (`chrislusf/seaweedfs:4.47`); подключиться к уже существующему MinIO можно через `ANCHORAGE_S3_*`.

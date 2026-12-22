@@ -157,6 +157,7 @@ export J='Content-Type: application/json'
 Создание проектов — `create_projects` (у `developer` — если `creation_restriction: everyone`).
 
 `GET /api/v1/projects/{name}` возвращает `allowed_actions` — действия вызывающего в проекте.
+При `summary=1` сервер может взять объём и счётчики проекта из сводки не старше 15 секунд. Права проверяются при каждом запросе. Без параметра сервер пересчитывает показатели. Проверка квоты при записи всегда использует актуальные данные.
 `GET /api/v1/me` для пользователя добавляет `system_role` (собственная), `system_roles` (собственная и ролей
 групп), `groups` (`[{id, name, system_role}]`), `capabilities`, `global_actions`, `action_ceiling` (только при
 потолке) и `session` (запрос пришёл с токеном сеанса).
@@ -851,6 +852,8 @@ curl -s -H "$J" -u "$ADMIN" -X POST $A/api/v1/admin/robots/rename -d '{"dry_run"
 ```
 
 ### `GET /api/v1/projects/{name}/artifacts` (`read`)
+
+При `summary=1` у Docker-образов пропускается массив `metadata.layers`. Полные данные доступны через `GET /api/v1/artifacts/{id}`.
 Параметры: `format` (`docker|pypi|composer|go|npm`), `category` (`images` = docker, `packages` = pypi|composer|go|npm;
 другое значение → `400`; вместе с `format` действуют оба условия, например `category=images&format=go` вернёт
 пустой список), `q` (подстрока имени; `%`, `_` и `\` ищутся буквально), `page` (с 1), `page_size` (по умолчанию 50, максимум 500),

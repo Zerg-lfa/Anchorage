@@ -51,7 +51,7 @@ import (
 //go:embed static/index.html static/i18n.js static/app.js static/admin-*.js static/upstream.js static/app.css static/fonts static/favicon.svg static/favicon-32.png static/apple-touch-icon.png
 var files embed.FS
 
-const indexCSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-2VlzvQZB79rchCgWnNef36P0/27FqVGI/jaFlPeCLEY='; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+const indexCSP = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-RTGi6e2Y+L6ktmjUkgcNLvNFKQ3MpokE1KtnFCbwQZQ='; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 const (
 	cacheImmutable  = "public, max-age=31536000, immutable"
@@ -82,24 +82,6 @@ type asset struct {
 func staticAsset(body []byte, ctype string) *asset {
 	sum := sha256.Sum256(body)
 	return &asset{body: body, ctype: ctype, etag: `"` + hex.EncodeToString(sum[:16]) + `"`}
-}
-
-func acceptsGzip(headers []string) bool {
-	for _, header := range headers {
-		for part := range strings.SplitSeq(header, ",") {
-			coding, params, hasParams := strings.Cut(part, ";")
-			if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
-				continue
-			}
-			if !hasParams {
-				return true
-			}
-			key, value, ok := strings.Cut(params, "=")
-			quality, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-			return ok && strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && quality > 0 && quality <= 1
-		}
-	}
-	return false
 }
 
 // bundle is the static content prepared once at startup.
@@ -154,7 +136,7 @@ func newBundle(fsys fs.FS) (*bundle, error) {
 	}
 	bu := &bundle{version: hex.EncodeToString(h.Sum(nil))[:16], assets: make(map[string]*asset, len(names))}
 	var compressed bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&compressed, gzip.BestSpeed)
+	writer, err := gzip.NewWriterLevel(&compressed, gzip.DefaultCompression)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +239,7 @@ func serveAsset(w http.ResponseWriter, r *http.Request, name string, a *asset) {
 	h := w.Header()
 	if a.compressed != nil {
 		h.Add("Vary", "Accept-Encoding")
-		if r.Header.Get("Range") == "" && acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		if r.Header.Get("Range") == "" && app.AcceptsGzip(r.Header.Values("Accept-Encoding")) {
 			a = a.compressed
 			h.Set("Content-Encoding", "gzip")
 			h.Set("Content-Length", strconv.Itoa(len(a.body)))
@@ -345,11 +327,9 @@ func (m *Module) streamIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	var out io.Writer = w
 	var gz *gzip.Writer
-	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
+	compress := app.AcceptsGzip(r.Header.Values("Accept-Encoding"))
+	if compress {
 		h.Set("Content-Encoding", "gzip")
-		if err := http.NewResponseController(w).Flush(); err != nil && r.Context().Err() != nil {
-			return
-		}
 		gz = indexWriters.Get().(*gzip.Writer)
 		gz.Reset(w)
 		defer func() {
@@ -368,7 +348,6 @@ func (m *Module) streamIndex(w http.ResponseWriter, r *http.Request) {
 	if err := http.NewResponseController(w).Flush(); err != nil && r.Context().Err() != nil {
 		return
 	}
-	io.WriteString(out, `<main id="app" tabindex="-1">`)
 	var payload []byte
 	content := m.b.loading
 	if data, err := m.bootstrap(r); err == nil {
@@ -379,6 +358,10 @@ func (m *Module) streamIndex(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if r.Context().Err() != nil {
+		return
+	}
+	io.WriteString(out, `<main id="app" tabindex="-1">`)
 	out.Write(content)
 	io.WriteString(out, "</main>")
 	if payload != nil {

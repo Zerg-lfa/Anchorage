@@ -59,3 +59,33 @@ func TestPagedRows(t *testing.T) {
  assert.equal(pagedRows([],()=>0).controls,null);
 `)
 }
+
+func TestFirstPackageAfterOverview(t *testing.T) {
+	got := runNode(t, jsDecls(t, "projectPage", "kindOf", "countOf")+`
+const assert=require('node:assert/strict')
+function N_(s){return s}
+const calls=[]
+const api=async(method,path)=>{
+ calls.push(path)
+ return {kind:'service',counts:{packages:path.endsWith('?summary=1')?0:1}}
+}
+async function run(){
+ const p=await projectPage('test','packages',()=>true)
+ assert.equal(p.counts.packages,1)
+ assert.deepEqual(calls,['/api/v1/projects/test?summary=1','/api/v1/projects/test'])
+ await projectPage('test','packages',()=>false)
+ assert.equal(calls.length,3)
+ for(const tab of ['robots','members','howto']){
+   await projectPage('test',tab,()=>true)
+   assert.equal(calls.at(-1),'/api/v1/projects/test?summary=1')
+ }
+ await projectPage('test','settings',()=>true)
+ assert.equal(calls.at(-1),'/api/v1/projects/test')
+ process.stdout.write('ok')
+}
+run().catch(e=>{console.error(e);process.exitCode=1})
+`)
+	if got != "ok" {
+		t.Fatal(got)
+	}
+}

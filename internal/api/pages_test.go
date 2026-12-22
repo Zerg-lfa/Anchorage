@@ -15,7 +15,29 @@ func TestPackageListSummary(t *testing.T) {
 		e.addArtifact("pubpkg", store.FormatPyPI, "different", v, false)
 	}
 	for _, c := range []cred{alice, bob, anon} {
-		for _, path := range []string{"php/packages?sort=updated", "python/packages?sort=name", "php/packages?sort=usage&q=log", "php/packages?vulnerable=1", "python/packages?page_size=1&page=2"} {
+		for _, path := range []string{
+			"php/packages?sort=usage&page_size=1",
+			"php/packages?sort=usage&page_size=1&page=2",
+			"php/packages?sort=usage&page=99",
+			"php/packages?sort=updated",
+			"php/packages?sort=updated&page_size=1&page=2",
+			"php/packages?sort=updated&q=log",
+			"php/packages?q=acme",
+			"php/packages?q=%25",
+			"php/packages?q=acme&page=90",
+			"python/packages?sort=name",
+			"php/packages?sort=usage&q=log",
+			"php/packages?sort=usage&q=acme&page_size=1",
+			"php/packages?sort=usage&q=acme&page_size=1&page=2",
+			"php/packages?sort=usage&q=acme&page=90",
+			"php/packages?sort=usage&q=%25",
+			"php/packages?sort=usage&vulnerable=1",
+			"php/packages?sort=usage&vulnerable=1&q=log",
+			"php/packages?vulnerable=1",
+			"php/packages?vulnerable=1&q=log",
+			"php/packages?vulnerable=1&sort=updated",
+			"python/packages?page_size=1&page=2",
+		} {
 			get := func(extra string) map[string]any {
 				var page map[string]any
 				if code := e.do(c, "GET", "/api/v1/ecosystems/"+path+extra, nil, &page); code != 200 {

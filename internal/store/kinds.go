@@ -70,7 +70,7 @@ type ArtifactCounts struct {
 // attestation manifest).
 func (s *Store) CountArtifacts(ctx context.Context, projectID int64) (*ArtifactCounts, error) {
 	c := &ArtifactCounts{ByFormat: map[string]int64{FormatDocker: 0, FormatPyPI: 0, FormatComposer: 0, FormatGo: 0, FormatNpm: 0}}
-	top, targs := dockerTopLevelSQL(s.dialect, projectID)
+	top, targs := dockerTopLevelSQL(s.dialect, projectID, "")
 	rows, err := s.DB.QueryContext(ctx, `SELECT format, COUNT(*), COUNT(DISTINCT name) FROM artifacts WHERE project_id=? AND `+top+` GROUP BY format`,
 		append([]any{projectID}, targs...)...)
 	if err != nil {

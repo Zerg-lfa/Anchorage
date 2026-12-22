@@ -28,7 +28,7 @@ services:
         condition: service_healthy
     environment:
       ANCHORAGE_DB_DRIVER: postgres
-      ANCHORAGE_DB_DSN: postgres://anchorage:${POSTGRES_PASSWORD}@postgres:5432/anchorage?sslmode=disable
+      ANCHORAGE_DB_DSN: postgres://anchorage:${POSTGRES_PASSWORD}@postgres:5432/anchorage?sslmode=disable&jit=off
       # Обязателен с PostgreSQL: файла secret.key рядом с базой нет.
       ANCHORAGE_SECRET_KEY: ${ANCHORAGE_SECRET_KEY:?set ANCHORAGE_SECRET_KEY in .env (openssl rand -base64 32)}
 

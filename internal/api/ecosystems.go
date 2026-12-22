@@ -299,6 +299,10 @@ func newerArtifact(eco string, a, b store.PackageVersion, comparisons map[[2]str
 			return c > 0
 		}
 	}
+	return newerUpload(a, b)
+}
+
+func newerUpload(a, b store.PackageVersion) bool {
 	if !a.CreatedAt.Equal(b.CreatedAt) {
 		return a.CreatedAt.After(b.CreatedAt)
 	}
@@ -336,7 +340,15 @@ func (v *versionSummary) collector(eco string) func(store.PackageVersion) {
 
 func (m *Module) listEcosystems(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	_, ids, _, err := m.readableProjects(ctx, principal(r))
+	p := principal(r)
+	global := p.ReadsAll()
+	var ids []int64
+	var err error
+	if global {
+		ids, err = m.d.Store.AllProjectIDs(ctx)
+	} else {
+		_, ids, _, err = m.readableProjects(ctx, p)
+	}
 	if err != nil {
 		m.internal(w, r, err)
 		return
@@ -347,7 +359,6 @@ func (m *Module) listEcosystems(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := scopeKey(ids, revision)
-	global := principal(r).ReadsAll()
 	key := fmt.Sprintf("%x:%d:%t", scope.scope, scope.revision, global)
 	out, err := sharedRead(ctx, &m.overview.flight, key, func() ([]*ecosystemView, error) {
 		return m.loadEcosystems(ctx, ids, global)
@@ -505,7 +516,7 @@ func (m *Module) packageGroups(ctx context.Context, eco store.Ecosystem, ids []i
 		return nil, err
 	}
 	return m.catalog.get(ctx, eco.ID+":"+q, scopeKey(ids, revision), len(q) <= 256, func() ([]*pkgGroup, error) {
-		return m.packageSummaries(ctx, eco, ids, q, 0, 0)
+		return m.packageSummaries(ctx, eco, ids, q, 0, 0, nil)
 	})
 }
 
@@ -545,7 +556,7 @@ func (c *catalogReads) get(ctx context.Context, ecosystem string, scope overview
 	})
 }
 
-func (m *Module) packageSummaries(ctx context.Context, eco store.Ecosystem, ids []int64, q string, limit, offset int) ([]*pkgGroup, error) {
+func (m *Module) packageSummaries(ctx context.Context, eco store.Ecosystem, ids []int64, q string, limit, offset int, names []string) ([]*pkgGroup, error) {
 	byName := make(map[string]*pkgGroup)
 	comparisons := make(map[[2]string]int)
 	var groups []*pkgGroup
@@ -576,7 +587,9 @@ func (m *Module) packageSummaries(ctx context.Context, eco store.Ecosystem, ids 
 		}
 	}
 	var err error
-	if limit > 0 {
+	if names != nil {
+		err = m.d.Store.VisitCatalogNames(ctx, eco.Format, ids, names, visit)
+	} else if limit > 0 {
 		err = m.d.Store.VisitCatalogPage(ctx, eco.Format, ids, limit, offset, visit)
 	} else {
 		err = m.d.Store.VisitPackageVersions(ctx, eco.Format, ids, q, visit)
@@ -613,9 +626,25 @@ func groupPackages(eco string, arts []*store.Artifact) []*pkgGroup {
 		}
 	}
 	for _, g := range out {
-		sort.SliceStable(g.arts, func(i, j int) bool {
-			return newerArtifact(eco, packageVersion(g.arts[i]), packageVersion(g.arts[j]), comparisons)
-		})
+		if eco == store.EcosystemPHP && len(g.arts) > 2 {
+			keys := make(map[string]composer.SortKey, len(g.arts))
+			for _, a := range g.arts {
+				if _, ok := keys[a.Version]; !ok {
+					keys[a.Version] = composer.VersionSortKey(a.Version)
+				}
+			}
+			sort.SliceStable(g.arts, func(i, j int) bool {
+				a, b := g.arts[i], g.arts[j]
+				if c := keys[a.Version].Compare(keys[b.Version]); c != 0 {
+					return c > 0
+				}
+				return newerUpload(packageVersion(a), packageVersion(b))
+			})
+		} else {
+			sort.SliceStable(g.arts, func(i, j int) bool {
+				return newerArtifact(eco, packageVersion(g.arts[i]), packageVersion(g.arts[j]), comparisons)
+			})
+		}
 		for i, a := range g.arts {
 			if stableVersion(eco, a.Version) {
 				g.latest = i
@@ -799,6 +828,95 @@ func (m *Module) buildItems(ctx context.Context, eco store.Ecosystem, groups []*
 	return items, nil
 }
 
+func (m *Module) catalogScores(ctx context.Context, eco store.Ecosystem, ids []int64, set store.ProjectSet, names []string) (map[string]int, error) {
+	load := func() (map[string]int, error) {
+		scores, err := m.d.Store.PackageUsageScores(ctx, eco.Format, names, set)
+		if err != nil {
+			return nil, err
+		}
+		images, err := m.d.Store.ImageUseScores(ctx, eco.ID, names, set)
+		if err != nil {
+			return nil, err
+		}
+		for name, n := range images {
+			scores[name] += n
+		}
+		return scores, nil
+	}
+	if names == nil {
+		key := fmt.Sprintf("usage:%s:%t:%x", eco.ID, set == nil, scopeKey(ids, 0).scope)
+		return sharedRead(ctx, &m.projectPages, key, load)
+	}
+	return load()
+
+}
+
+func (m *Module) usagePage(ctx context.Context, eco store.Ecosystem, ids []int64, set store.ProjectSet, offset, size int) ([]*pkgGroup, error) {
+	names, err := m.d.Store.CatalogNames(ctx, eco.Format, ids)
+	if err != nil || offset >= len(names) {
+		return nil, err
+	}
+	return m.rankedPage(ctx, eco, ids, set, names, offset, size)
+}
+
+func (m *Module) rankedPage(ctx context.Context, eco store.Ecosystem, ids []int64, set store.ProjectSet, names []string, offset, size int) ([]*pkgGroup, error) {
+	if len(names) == 1 {
+		return m.packageSummaries(ctx, eco, ids, "", 0, 0, names)
+	}
+	score, err := m.catalogScores(ctx, eco, ids, set, nil)
+	if err != nil {
+		return nil, err
+	}
+	less := func(a, b string) bool {
+		if score[a] != score[b] {
+			return score[a] > score[b]
+		}
+		return a < b
+	}
+	sort.Slice(names, func(i, j int) bool { return less(names[i], names[j]) })
+	names = names[offset:min(offset+size, len(names))]
+	groups, err := m.packageSummaries(ctx, eco, ids, "", 0, 0, names)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(groups, func(i, j int) bool { return less(groups[i].name, groups[j].name) })
+	return groups, nil
+}
+
+type composerResult struct {
+	groups            []*pkgGroup
+	total, vulnerable int
+}
+
+func (m *Module) composerSummary(ctx context.Context, eco store.Ecosystem, ids []int64, set store.ProjectSet, v versionSummary, f store.ComposerFilter) (composerResult, error) {
+	key := fmt.Sprintf("composer:%t:%x:%d:%#v", set == nil, scopeKey(ids, v.revision).scope, v.revision, f)
+	return sharedRead(ctx, &m.projectPages, key, func() (composerResult, error) {
+		page, err := m.d.Store.ComposerPageNames(ctx, ids, v.composerFindings, f)
+		result := composerResult{total: page.Total, vulnerable: page.Vulnerable}
+		if err != nil || len(page.Names) == 0 {
+			return result, err
+		}
+		if f.ByUsage {
+			if f.Offset >= page.Total {
+				return result, nil
+			}
+			result.groups, err = m.rankedPage(ctx, eco, ids, set, page.Names, f.Offset, f.Limit)
+			return result, err
+		}
+		groups, err := m.packageSummaries(ctx, eco, ids, "", 0, 0, page.Names)
+		if err != nil {
+			return result, err
+		}
+		rank := make(map[string]int, len(page.Names))
+		for j, name := range page.Names {
+			rank[name] = j
+		}
+		sort.Slice(groups, func(i, j int) bool { return rank[groups[i].name] < rank[groups[j].name] })
+		result.groups = groups
+		return result, nil
+	})
+}
+
 // ---------- GET /api/v1/ecosystems/{id}/packages ----------
 
 func (m *Module) listEcosystemPackages(w http.ResponseWriter, r *http.Request) {
@@ -826,7 +944,8 @@ func (m *Module) listEcosystemPackages(w http.ResponseWriter, r *http.Request) {
 	}
 	onlyVulnerable := r.URL.Query().Get("vulnerable") == "1" || r.URL.Query().Get("vulnerable") == "true"
 	summary := r.URL.Query().Get("summary") == "1"
-	if summary && sortBy == "name" && q == "" && !onlyVulnerable && eco.ID != store.EcosystemNode && r.URL.Query().Get("framework") == "" {
+	composerPage := eco.Format == store.FormatComposer && (sortBy == "updated" || q != "" || onlyVulnerable)
+	if summary && (composerPage || (sortBy == "name" || sortBy == "usage") && q == "" && !onlyVulnerable) && eco.ID != store.EcosystemNode && r.URL.Query().Get("framework") == "" {
 		totals, err := m.scopedOverview(ctx, ids, principal(r).ReadsAll())
 		if err != nil {
 			m.internal(w, r, err)
@@ -837,9 +956,30 @@ func (m *Module) listEcosystemPackages(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			v := totals[i]
-			key := fmt.Sprintf("%s:%d:%d", eco.ID, page, size)
-			groups, err := m.catalogPage.get(ctx, key, scopeKey(ids, v.revision), true, func() ([]*pkgGroup, error) {
-				groups, err := m.packageSummaries(ctx, eco, ids, "", size, (page-1)*size)
+			if composerPage {
+				filter := store.ComposerFilter{Query: q, ByUsage: sortBy == "usage", Updated: sortBy == "updated", OnlyVulnerable: onlyVulnerable, Offset: (page - 1) * size, Limit: size}
+				data, err := m.composerSummary(ctx, eco, ids, set, v, filter)
+				if err != nil {
+					m.internal(w, r, err)
+					return
+				}
+				revision, err := m.d.Store.CatalogRevision(ctx)
+				if err != nil {
+					m.internal(w, r, err)
+					return
+				}
+				if revision != v.revision {
+					break
+				}
+				m.writePackagePage(w, r, eco, readable, set, data.groups, page, size, data.total, data.vulnerable, nil)
+				return
+			}
+			key := fmt.Sprintf("%s:%s:%d:%d:%t", eco.ID, sortBy, page, size, set == nil)
+			groups, err := m.catalogPage.get(ctx, key, scopeKey(ids, v.revision), sortBy == "name", func() ([]*pkgGroup, error) {
+				if sortBy == "usage" {
+					return m.usagePage(ctx, eco, ids, set, (page-1)*size, size)
+				}
+				groups, err := m.packageSummaries(ctx, eco, ids, "", size, (page-1)*size, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -927,18 +1067,10 @@ func (m *Module) listEcosystemPackages(w http.ResponseWriter, r *http.Request) {
 		}
 		score := map[string]int{}
 		if len(groups) > 0 {
-			pkgScores, err := m.d.Store.PackageUsageScores(ctx, eco.Format, names, set)
+			score, err = m.catalogScores(ctx, eco, ids, set, names)
 			if err != nil {
 				m.internal(w, r, err)
 				return
-			}
-			imgScores, err := m.d.Store.ImageUseScores(ctx, eco.ID, names, set)
-			if err != nil {
-				m.internal(w, r, err)
-				return
-			}
-			for _, g := range groups {
-				score[g.name] = pkgScores[g.name] + imgScores[g.name]
 			}
 		}
 		sort.SliceStable(groups, func(i, j int) bool {
@@ -986,7 +1118,7 @@ func (m *Module) writePackagePage(w http.ResponseWriter, r *http.Request, eco st
 	if frameworkTotals != nil {
 		res["frameworks_total"] = frameworkTotals
 	}
-	app.WriteJSON(w, http.StatusOK, res)
+	app.WriteList(w, r, res)
 }
 
 // ---------- GET /api/v1/ecosystems/{id}/packages/{name...} ----------
@@ -1009,12 +1141,30 @@ func (m *Module) getEcosystemPackage(w http.ResponseWriter, r *http.Request) {
 		m.internal(w, r, err)
 		return
 	}
-	arts, err := m.d.Store.ListFormatArtifacts(ctx, eco.Format, ids, "", name)
+	load := func() ([]*pkgGroup, error) {
+		arts, err := m.d.Store.ListFormatArtifacts(ctx, eco.Format, ids, "", name)
+		if err != nil {
+			return nil, err
+		}
+		return groupPackages(eco.ID, arts), nil
+	}
+	var groups []*pkgGroup
+	if eco.ID == store.EcosystemPHP && name != "" {
+		revision, e := m.d.Store.CatalogRevision(ctx)
+		if e != nil {
+			m.internal(w, r, e)
+			return
+		}
+		key := fmt.Sprintf("%d:%x:%s", revision, scopeKey(ids, revision).scope, name)
+		groups, err = sharedRead(ctx, &m.composerDetails, key, load)
+	} else if name != "" {
+		groups, err = load()
+	}
 	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
-	if name == "" || len(arts) == 0 {
+	if len(groups) == 0 {
 		if !p.Authenticated() {
 			deny(w, r)
 			return
@@ -1022,7 +1172,6 @@ func (m *Module) getEcosystemPackage(w http.ResponseWriter, r *http.Request) {
 		notFound(w, "package")
 		return
 	}
-	groups := groupPackages(eco.ID, arts)
 	usage, err := m.loadUsage(ctx, eco, []string{name}, set)
 	if err != nil {
 		m.internal(w, r, err)
@@ -1040,22 +1189,22 @@ func (m *Module) getEcosystemPackage(w http.ResponseWriter, r *http.Request) {
 	for _, row := range usage.rows[name] {
 		consumers[row.ArtifactID] = append(consumers[row.ArtifactID], row)
 	}
-	versionKey := func(version string) string {
-		if normalized := normalizeVersion(eco.ID, version); normalized != "" {
+	versionKey := func(version, normalized string) string {
+		if normalized != "" {
 			return normalized
 		}
 		return ":" + version
 	}
 	images := make(map[string][]*store.ImageUse)
 	for _, im := range usage.images[name] {
-		key := versionKey(im.Version)
+		key := versionKey(im.Version, normalizeVersion(eco.ID, im.Version))
 		images[key] = append(images[key], im)
 	}
 	perVersion := usageData{rows: map[string][]*store.PackageUsage{}, images: map[string][]*store.ImageUse{}}
 	it.Versions = make([]*versionDetail, len(it.all))
 	for i, v := range it.all {
 		perVersion.rows[name] = consumers[v.ArtifactID]
-		perVersion.images[name] = images[versionKey(v.Version)]
+		perVersion.images[name] = images[versionKey(v.Version, v.VersionNormalized)]
 		it.Versions[i] = &versionDetail{versionView: *v, UsedBy: perVersion.usedBy(eco.ID, name, latest, readable, g.arts[i])}
 	}
 	it.RecentDownloads, err = m.recentDownloads(ctx, eco, name, p, readable, set)

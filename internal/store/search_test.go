@@ -1,6 +1,9 @@
 package store
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func TestSearchArtifactsProjectScope(t *testing.T) {
 	s := opsStore(t)
@@ -23,6 +26,10 @@ func TestSearchArtifactsProjectScope(t *testing.T) {
 	f := ArtifactFilter{Limit: 100, TopLevel: true, Query: "common"}
 	for _, scope := range [][]int64{nil, {}, ids[:1], ids[:2]} {
 		got, err := s.SearchArtifacts(ctx, scope, f)
+		indexed, indexErr := s.SearchVisibleArtifacts(ctx, scope, f, true)
+		if indexErr != nil || !reflect.DeepEqual(got, indexed) {
+			t.Fatalf("indexed scope %v: %v %v", scope, indexed, indexErr)
+		}
 		if err != nil || len(got) != len(scope) {
 			t.Fatalf("scope %v: %v %v", scope, got, err)
 		}

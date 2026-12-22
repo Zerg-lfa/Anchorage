@@ -433,6 +433,34 @@ func (s *Store) GetProjectByName(ctx context.Context, name string) (*Project, er
 	})
 }
 
+func (s *Store) AllProjectIDs(ctx context.Context) ([]int64, error) {
+	if s.records() != nil {
+		projects, err := s.ListProjects(ctx)
+		if err != nil {
+			return nil, err
+		}
+		ids := make([]int64, len(projects))
+		for i, p := range projects {
+			ids[i] = p.ID
+		}
+		return ids, nil
+	}
+	rows, err := s.DB.QueryContext(ctx, "SELECT id FROM projects")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *Store) ListProjects(ctx context.Context) ([]*Project, error) {
 	return cache.Load(ctx, s.records(), nsProjects, "list", 0, func() ([]*Project, error) { return s.listProjectsDB(ctx) })
 }
@@ -841,7 +869,7 @@ func (s *Store) artifactWhere(f ArtifactFilter) (string, []any) {
 		q += ` AND EXISTS (SELECT 1 FROM docker_tags dt WHERE dt.artifact_id = artifacts.id)`
 	}
 	if f.TopLevel {
-		c, a := dockerTopLevelSQL(s.dialect, f.ProjectID)
+		c, a := dockerTopLevelSQL(s.dialect, f.ProjectID, f.Name)
 		q += ` AND ` + c
 		args = append(args, a...)
 	}

@@ -41,11 +41,12 @@ func scopeKey(ids []int64, revision uint64) overviewKey {
 }
 
 type versionSummary struct {
-	revision   uint64
-	vulnerable int64
-	packages   int64
-	versions   int64
-	latest     []int64
+	revision         uint64
+	vulnerable       int64
+	packages         int64
+	versions         int64
+	latest           []int64
+	composerFindings []int64
 }
 
 type overviewEntry struct {
@@ -128,7 +129,7 @@ func (c *overviewCache) get(ctx context.Context, key overviewKey, load func() ([
 		if err == nil {
 			size := 0
 			for _, s := range result {
-				size += cap(s.latest)
+				size += cap(s.latest) + cap(s.composerFindings)
 			}
 			e.summaries = result
 			keep = size <= overviewIDs
@@ -185,9 +186,12 @@ func (m *Module) scopedOverview(ctx context.Context, ids []int64, global bool) (
 			if err != nil {
 				return nil, err
 			}
-			for _, report := range reports {
+			for id, report := range reports {
 				if hasFindings(report) {
 					v.vulnerable++
+					if e.Format == store.FormatComposer {
+						v.composerFindings = append(v.composerFindings, id)
+					}
 				}
 			}
 		}

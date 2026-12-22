@@ -2,11 +2,16 @@
 package app
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
+	"strings"
+	"sync"
 
 	"anchorage/internal/auth"
 	"anchorage/internal/config"
@@ -102,4 +107,54 @@ func Deny(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteError(w, http.StatusForbidden, "forbidden")
+}
+
+func AcceptsGzip(headers []string) bool {
+	for _, header := range headers {
+		for part := range strings.SplitSeq(header, ",") {
+			coding, params, hasParams := strings.Cut(part, ";")
+			if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+				continue
+			}
+			if !hasParams {
+				return true
+			}
+			key, value, ok := strings.Cut(params, "=")
+			quality, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+			return ok && strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && quality > 0 && quality <= 1
+		}
+	}
+	return false
+}
+
+var listWriters = sync.Pool{New: func() any {
+	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+	return w
+}}
+
+func WriteList(w http.ResponseWriter, r *http.Request, v any) {
+	h := w.Header()
+	h.Add("Vary", "Accept-Encoding")
+	if !AcceptsGzip(r.Header.Values("Accept-Encoding")) || h.Get("Content-Encoding") != "" {
+		WriteJSON(w, http.StatusOK, v)
+		return
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "cannot encode response")
+		return
+	}
+	h.Set("Content-Type", "application/json")
+	data = append(data, '\n')
+	if len(data) < 4096 {
+		_, _ = w.Write(data)
+		return
+	}
+	h.Set("Content-Encoding", "gzip")
+	gz := listWriters.Get().(*gzip.Writer)
+	gz.Reset(w)
+	_, _ = gz.Write(data)
+	_ = gz.Close()
+	gz.Reset(io.Discard)
+	listWriters.Put(gz)
 }

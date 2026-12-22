@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"maps"
 	"time"
 )
 
@@ -14,9 +15,50 @@ func (s *Store) projectReader() *sql.DB {
 }
 
 func (s *Store) ProjectUsageAndCounts(ctx context.Context) (map[int64]int64, map[int64]*ArtifactCounts, error) {
+	usage, counts, err := s.artifactTotals(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := s.addDockerUsage(ctx, usage); err != nil {
+		return nil, nil, err
+	}
+	return usage, counts, nil
+}
+
+type ArtifactTotals struct {
+	revision uint64
+	expires  time.Time
+	usage    map[int64]int64
+	counts   map[int64]*ArtifactCounts
+}
+
+func (s *Store) RefreshProjectTotals(ctx context.Context, previous *ArtifactTotals) (map[int64]int64, map[int64]*ArtifactCounts, *ArtifactTotals, error) {
+	if s.dialect != dialectPostgres {
+		usage, counts, err := s.ProjectUsageAndCounts(ctx)
+		return usage, counts, nil, err
+	}
+	before, readErr := s.CatalogRevision(ctx)
+	if previous == nil || readErr != nil || previous.revision != before || !time.Now().Before(previous.expires) {
+		usage, counts, err := s.artifactTotals(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		previous = &ArtifactTotals{revision: before, usage: usage, counts: counts}
+		if after, err := s.CatalogRevision(ctx); readErr == nil && err == nil && before == after {
+			previous.expires = time.Now().Add(time.Minute)
+		}
+	}
+	usage := maps.Clone(previous.usage)
+	if err := s.addDockerUsage(ctx, usage); err != nil {
+		return nil, nil, nil, err
+	}
+	return usage, previous.counts, previous, nil
+}
+
+func (s *Store) artifactTotals(ctx context.Context) (map[int64]int64, map[int64]*ArtifactCounts, error) {
 	usage := map[int64]int64{}
 	counts := map[int64]*ArtifactCounts{}
-	top, _ := dockerTopLevelSQL(s.dialect, 0)
+	top, _ := dockerTopLevelSQL(s.dialect, 0, "")
 	rows, err := s.projectReader().QueryContext(ctx, `
 		SELECT project_id, format, COUNT(*), COALESCE(SUM(size), 0), 0
 		FROM artifacts WHERE format <> 'docker' GROUP BY project_id, format
@@ -50,9 +92,6 @@ func (s *Store) ProjectUsageAndCounts(ctx context.Context) (map[int64]int64, map
 	if err := rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	if err := s.addDockerUsage(ctx, usage); err != nil {
-		return nil, nil, err
-	}
 	return usage, counts, nil
 }
 
@@ -66,11 +105,14 @@ func (s *Store) addDockerUsage(ctx context.Context, usage map[int64]int64) error
 		  SELECT project_id, digest, CAST(COALESCE(json_extract(metadata,'$.manifest_size'), 0) AS INTEGER)
 		    FROM artifacts WHERE format=?1
 		  UNION ALL
-		  SELECT a.project_id, json_extract(l.value,'$.digest'),
-		         CAST(COALESCE((SELECT MAX(b.size) FROM docker_blob_links b WHERE b.digest=json_extract(l.value,'$.digest')),
-		                       json_extract(l.value,'$.size'), 0) AS INTEGER)
-		    FROM artifacts a, json_each(a.metadata,'$.layers') l
-		    WHERE a.format=?1 AND json_type(l.value,'$.urls') IS NULL
+		  SELECT project_id, digest, COALESCE((SELECT MAX(b.size) FROM docker_blob_links b WHERE b.digest=layers.digest), layers.size)
+		    FROM (
+		      SELECT a.project_id, json_extract(l.value,'$.digest') AS digest,
+		             MAX(CAST(COALESCE(json_extract(l.value,'$.size'), 0) AS INTEGER)) AS size
+		        FROM artifacts a, jsonb_each(a.metadata,'$.layers') l
+		       WHERE a.format=?1 AND json_type(l.value,'$.urls') IS NULL
+		       GROUP BY a.project_id, json_extract(l.value,'$.digest')
+		    ) layers
 		)
 		SELECT project_id, COALESCE(SUM(sz), 0) FROM (SELECT project_id, MAX(size) AS sz FROM refs WHERE digest IS NOT NULL GROUP BY project_id, digest) GROUP BY project_id`
 	if s.dialect == dialectPostgres {

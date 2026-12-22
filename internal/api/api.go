@@ -36,12 +36,15 @@ const maxBody = 1 << 20
 var nameRe = regexp.MustCompile(`^[a-z0-9]+(?:[._-][a-z0-9]+)*$`)
 
 type Module struct {
-	overview    overviewCache
-	catalog     catalogReads
-	catalogPage catalogReads
-	searches    singleflight.Group
-	imageUses   singleflight.Group
-	d           *app.Deps
+	overview        overviewCache
+	catalog         catalogReads
+	catalogPage     catalogReads
+	searches        singleflight.Group
+	imageUses       singleflight.Group
+	composerDetails singleflight.Group
+	projectStats    singleflight.Group
+	projectPages    singleflight.Group
+	d               *app.Deps
 	// agg memoizes the projects-list aggregates (per-project usage and
 	// counts) for a few seconds; see projectAggCache.
 	agg *projectAggCache
@@ -375,21 +378,22 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-func sharedRead[T any](ctx context.Context, group *singleflight.Group, key string, load func() ([]T, error)) ([]T, error) {
+func sharedRead[T any](ctx context.Context, group *singleflight.Group, key string, load func() (T, error)) (T, error) {
+	var zero T
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return zero, err
 	}
 	result := group.DoChan(key, func() (any, error) { return load() })
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	case r := <-result:
 		if r.Shared && ctx.Err() == nil && (errors.Is(r.Err, context.Canceled) || errors.Is(r.Err, context.DeadlineExceeded)) {
 			return load()
 		}
 		if r.Err != nil {
-			return nil, r.Err
+			return zero, r.Err
 		}
-		return r.Val.([]T), nil
+		return r.Val.(T), nil
 	}
 }

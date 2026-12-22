@@ -35,11 +35,19 @@ type projectAggregates struct {
 // it in parallel and contending on the database.
 type projectAggCache struct {
 	flight singleflight.Group
+	totals *store.ArtifactTotals
 
 	mu         sync.Mutex
 	value      *projectAggregates
 	expiry     time.Time
 	prefetched bool
+	refreshing bool
+	recent     struct {
+		id       int64
+		revision uint64
+		stats    projectStats
+		expires  time.Time
+	}
 }
 
 func newProjectAggCache() *projectAggCache { return &projectAggCache{} }
@@ -78,10 +86,19 @@ func (m *Module) WarmProjectOverview(ctx context.Context) {
 
 func (c *projectAggCache) compute(ctx context.Context, s *store.Store, prefetch bool) (*projectAggregates, error) {
 	v, err, _ := c.flight.Do("projects", func() (any, error) {
-		usage, counts, err := s.ProjectUsageAndCounts(ctx)
+		if projectAggTTL <= 0 {
+			c.totals = nil
+			usage, counts, err := s.ProjectUsageAndCounts(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &projectAggregates{usage: usage, counts: counts}, nil
+		}
+		usage, counts, totals, err := s.RefreshProjectTotals(ctx, c.totals)
 		if err != nil {
 			return nil, err
 		}
+		c.totals = totals
 		agg := &projectAggregates{usage: usage, counts: counts}
 		if projectAggTTL > 0 {
 			c.store(agg, prefetch)
@@ -102,15 +119,25 @@ func (c *projectAggCache) get(ctx context.Context, s *store.Store) (*projectAggr
 	if projectAggTTL <= 0 {
 		return c.compute(ctx, s, false)
 	}
-	v, fresh := c.cached()
-	if fresh {
-		return v, nil
+	v, _ := c.cached()
+	if v == nil {
+		return c.compute(ctx, s, false)
 	}
-	if v != nil {
-		// Serve stale now; refresh in the background (detached from this
-		// request's lifetime). singleflight collapses parallel refreshes.
-		go c.compute(context.WithoutCancel(ctx), s, false)
-		return v, nil
+	c.mu.Lock()
+	refresh := !c.refreshing && c.value == v && time.Until(c.expiry) < projectAggTTL/3
+	if refresh {
+		c.refreshing = true
 	}
-	return c.compute(ctx, s, false)
+	c.mu.Unlock()
+	if refresh {
+		go func() {
+			defer func() {
+				c.mu.Lock()
+				c.refreshing = false
+				c.mu.Unlock()
+			}()
+			c.compute(context.WithoutCancel(ctx), s, false)
+		}()
+	}
+	return v, nil
 }

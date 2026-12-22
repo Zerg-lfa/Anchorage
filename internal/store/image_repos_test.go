@@ -103,6 +103,12 @@ func TestImageRepositories(t *testing.T) {
 	if ph.ArtifactCount != 2 || ph.TagCount != 2 || ph.Size != 70 || ph.MaxScore == nil || *ph.MaxScore != 4 || ph.UpdatedAt.IsZero() {
 		t.Fatalf("php = %+v", ph)
 	}
+	for _, offset := range []int{0, 1, 2, 100} {
+		rows, total, err := s.ImageRepositoryPage(ctx, RepositoryFilter{ProjectID: p.ID, Limit: 1, Offset: offset})
+		if err != nil || total != 2 || (offset < 2 && len(rows) != 1) || (offset >= 2 && len(rows) != 0) {
+			t.Fatalf("offset %d: total=%d rows=%d err=%v", offset, total, len(rows), err)
+		}
+	}
 	if n, err := s.CountImageRepositories(ctx, RepositoryFilter{ProjectID: p.ID}); err != nil || n != 2 {
 		t.Fatalf("count = %d %v", n, err)
 	}
@@ -165,5 +171,39 @@ func TestImageRepositories(t *testing.T) {
 	}
 	if n, _ := s.CountArtifactsFiltered(ctx, f); n != 2 {
 		t.Fatalf("count tagged = %d", n)
+	}
+}
+
+func TestRepositoryMetadataShapes(t *testing.T) {
+	if testDialect != dialectPostgres {
+		t.Skip("PostgreSQL JSON arrays")
+	}
+	s, err := openTestStore(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := t.Context()
+	p := &Project{Name: "shapes"}
+	if err := s.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	for version, meta := range map[string]string{
+		"a": `{"layers":null}`,
+		"b": `{"layers":{}}`,
+		"c": `{"layers":[{"mediaType":"ordinary"}]}`,
+		"d": `{"layers":[{"mediaType":"application/vnd.in-toto+json"}]}`,
+		"e": `{"subject":"referrer"}`,
+		"f": `{"os":"unknown","architecture":"unknown"}`,
+		"g": `{"annotations":{"vnd.docker.reference.type":"attestation-manifest"}}`,
+	} {
+		a := &Artifact{ProjectID: p.ID, Format: FormatDocker, Name: "demo", Version: version, Digest: version, Size: 2, Metadata: []byte(meta)}
+		if err := s.UpsertArtifact(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repos, err := s.ListImageRepositories(ctx, RepositoryFilter{ProjectID: p.ID})
+	if err != nil || len(repos) != 1 || repos[0].ArtifactCount != 3 || repos[0].Size != 6 {
+		t.Fatalf("repos %v: %v", repos, err)
 	}
 }

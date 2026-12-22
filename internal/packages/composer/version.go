@@ -175,8 +175,24 @@ func parseComposer(v string) (composerVersion, bool) {
 // and its number. Branch versions ("dev-main") sort below every numbered
 // version, between themselves by name; invalid versions sort first.
 func CompareVersions(a, b string) int {
-	va, oka := parseComposer(a)
-	vb, okb := parseComposer(b)
+	return VersionSortKey(a).Compare(VersionSortKey(b))
+}
+
+type SortKey struct {
+	raw    string
+	parsed composerVersion
+	valid  bool
+}
+
+func VersionSortKey(v string) SortKey {
+	parsed, valid := parseComposer(v)
+	return SortKey{raw: v, parsed: parsed, valid: valid}
+}
+
+func (key SortKey) Compare(other SortKey) int {
+	a, b := key.raw, other.raw
+	va, vb := key.parsed, other.parsed
+	oka, okb := key.valid, other.valid
 	switch {
 	case !oka && !okb:
 		da, db := strings.HasPrefix(a, "dev-"), strings.HasPrefix(b, "dev-")

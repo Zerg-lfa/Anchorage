@@ -6,6 +6,7 @@ import (
 	"html/template"
 	"sort"
 	"strconv"
+	"strings"
 
 	"anchorage/internal/api"
 	"anchorage/internal/store"
@@ -19,9 +20,15 @@ type serviceCard struct {
 }
 
 type serviceBlock struct {
-	Name  string
-	Cards []serviceCard
-	More  []serviceCard
+	Name    string
+	indices []int
+	Pages   []servicePage
+}
+
+type servicePage struct {
+	Cards     []serviceCard
+	More      []string
+	Summaries template.HTML
 }
 
 var overviewTemplate = template.Must(template.New("overview").Parse(`
@@ -32,7 +39,7 @@ var overviewTemplate = template.Must(template.New("overview").Parse(`
 <div class="stat-row">{{range 4}}<div class="stat">{{template "bars"}}</div>{{end}}</div>
 <section class="ov-section"><div class="section-head"><h2>{{.Services}}</h2></div>
 {{range .Blocks}}<div class="group-block">{{if .Name}}<div class="group-head"><h3>{{.Name}}</h3></div>{{end}}
-<div class="grid">{{range .Cards}}<a class="card" href="#/projects/{{.Name}}"><div class="card-title"><span class="name">{{.Name}}</span><span class="badge vis-{{.Scope}}" title="{{.Hint}}">{{.Visibility}}</span></div>{{if .Description}}<p class="desc">{{.Description}}</p>{{end}}<div class="chips">{{if .Docker}}<span class="chip fmt-docker" title="Docker: {{.Docker}}">Docker<span class="n">{{.Docker}}</span></span>{{else}}<span class="small muted">{{$.Empty}}</span>{{end}}</div><div class="stats"><span>{{.Count}}</span><span>{{.Usage}}</span>{{if .Role}}<span>{{.Role}}</span>{{end}}</div></a>{{end}}{{range .More}}<a class="card" data-summary href="#/projects/{{.Name}}">{{.Name}}</a>{{end}}</div></div>{{end}}
+<div class="grid-stack">{{range .Pages}}<div class="grid">{{range .Cards}}<a class="card" href="#/projects/{{.Name}}"><div class="card-title"><span class="name">{{.Name}}</span><span class="badge vis-{{.Scope}}" title="{{.Hint}}">{{.Visibility}}</span></div>{{if .Description}}<p class="desc">{{.Description}}</p>{{end}}<div class="chips">{{if .Docker}}<span class="chip fmt-docker" title="Docker: {{.Docker}}">Docker<span class="n">{{.Docker}}</span></span>{{else}}<span class="small muted">{{$.Empty}}</span>{{end}}</div><div class="stats"><span>{{.Count}}</span><span>{{.Usage}}</span>{{if .Role}}<span>{{.Role}}</span>{{end}}</div></a>{{end}}{{.Summaries}}{{range .More}}<a class="card" data-summary href="#/projects/{{.}}">{{.}}</a>{{end}}</div>{{end}}</div></div>{{end}}
 </section></div>
 {{define "bars"}}<div class="skeleton"><span class="sk-bar"></span><span class="sk-bar"></span></div>{{end}}`))
 
@@ -68,6 +75,27 @@ func imageCount(n int64, en bool) string {
 	return strconv.FormatInt(n, 10) + " " + word
 }
 
+func summaryLinks(names []string) template.HTML {
+	var links strings.Builder
+	links.Grow(min(128<<10, len(names)*90))
+	for _, name := range names {
+		if name == "" {
+			return ""
+		}
+		for _, c := range name {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+				return ""
+			}
+		}
+		links.WriteString(`<a class="card" data-summary href="#/projects/`)
+		links.WriteString(name)
+		links.WriteString(`">`)
+		links.WriteString(name)
+		links.WriteString(`</a>`)
+	}
+	return template.HTML(links.String())
+}
+
 func renderOverview(data *api.Bootstrap) []byte {
 	if data.Me["session"] != true || data.SystemInfo["limited"] == true {
 		return nil
@@ -92,7 +120,7 @@ func renderOverview(data *api.Bootstrap) []byte {
 	}
 	groups := make(map[int64]*serviceBlock)
 	var blocks []*serviceBlock
-	for _, p := range data.Projects {
+	for i, p := range data.Projects {
 		if p.Kind == store.KindPackages {
 			continue
 		}
@@ -106,32 +134,7 @@ func renderOverview(data *api.Bootstrap) []byte {
 			groups[id] = block
 			blocks = append(blocks, block)
 		}
-		card := serviceCard{Name: p.Name, Description: p.Description, Usage: cardBytes(p.UsageBytes, en), Role: roles[p.Role]}
-		if card.Role == "" {
-			card.Role = string(p.Role)
-		}
-		if p.EffectiveQuotaBytes > 0 {
-			card.Usage += tr(" из ", " of ") + cardBytes(p.EffectiveQuotaBytes, en)
-		}
-		if p.Counts != nil {
-			card.Docker = p.Counts.ByFormat["docker"]
-			card.Count = imageCount(p.Counts.Images, en)
-		}
-		switch {
-		case p.Public:
-			card.Scope = "public"
-			card.Visibility = tr("публичный", "public")
-			card.Hint = tr("Чтение и скачивание без авторизации, в том числе из интернета, если сервер доступен извне.", "Read and download without authentication, including from the internet if the server is reachable from outside.")
-		case p.Internal:
-			card.Scope = "internal"
-			card.Visibility = tr("внутренний", "internal")
-			card.Hint = tr("Все вошедшие пользователи могут читать и скачивать. Загрузка — по ролям.", "All signed-in users can read and download. Uploads follow the roles.")
-		default:
-			card.Scope = "private"
-			card.Visibility = tr("приватный", "private")
-			card.Hint = tr("Только участники проекта и роботы с правами.", "Only project members and robots with permissions.")
-		}
-		block.Cards = append(block.Cards, card)
+		block.indices = append(block.indices, i)
 	}
 	if len(blocks) == 0 {
 		return nil
@@ -146,14 +149,59 @@ func renderOverview(data *api.Bootstrap) []byte {
 	if len(blocks) > 1 && groups[0] != nil {
 		groups[0].Name = tr("Без группы", "No group")
 	}
-	remaining := 48
+	remaining := 16
 	for _, b := range blocks {
-		sort.SliceStable(b.Cards, func(i, j int) bool { return order.CompareString(b.Cards[i].Name, b.Cards[j].Name) < 0 })
-		n := min(remaining, len(b.Cards))
-		b.Cards, b.More = b.Cards[:n], b.Cards[n:]
-		remaining -= n
+		sort.SliceStable(b.indices, func(i, j int) bool {
+			return order.CompareString(data.Projects[b.indices[i]].Name, data.Projects[b.indices[j]].Name) < 0
+		})
+		for start := 0; start < len(b.indices); start += 24 {
+			indices := b.indices[start:min(start+24, len(b.indices))]
+			n := min(remaining, len(indices))
+			var page servicePage
+			page.More = make([]string, 0, len(indices)-n)
+			for _, index := range indices[n:] {
+				page.More = append(page.More, data.Projects[index].Name)
+			}
+			if page.Summaries = summaryLinks(page.More); page.Summaries != "" {
+				page.More = nil
+			}
+			page.Cards = make([]serviceCard, 0, n)
+			for _, index := range indices[:n] {
+				p := data.Projects[index]
+				card := serviceCard{Name: p.Name, Description: p.Description, Usage: cardBytes(p.UsageBytes, en), Role: roles[p.Role]}
+				if card.Role == "" {
+					card.Role = string(p.Role)
+				}
+				if p.EffectiveQuotaBytes > 0 {
+					card.Usage += tr(" из ", " of ") + cardBytes(p.EffectiveQuotaBytes, en)
+				}
+				if p.Counts != nil {
+					card.Docker = p.Counts.ByFormat["docker"]
+					card.Count = imageCount(p.Counts.Images, en)
+				}
+				switch {
+				case p.Public:
+					card.Scope = "public"
+					card.Visibility = tr("публичный", "public")
+					card.Hint = tr("Чтение и скачивание без авторизации, в том числе из интернета, если сервер доступен извне.", "Read and download without authentication, including from the internet if the server is reachable from outside.")
+				case p.Internal:
+					card.Scope = "internal"
+					card.Visibility = tr("внутренний", "internal")
+					card.Hint = tr("Все вошедшие пользователи могут читать и скачивать. Загрузка — по ролям.", "All signed-in users can read and download. Uploads follow the roles.")
+				default:
+					card.Scope = "private"
+					card.Visibility = tr("приватный", "private")
+					card.Hint = tr("Только участники проекта и роботы с правами.", "Only project members and robots with permissions.")
+				}
+				page.Cards = append(page.Cards, card)
+			}
+			b.Pages = append(b.Pages, page)
+			remaining -= n
+		}
+
 	}
 	var buf bytes.Buffer
+	buf.Grow(min(128<<10, len(data.Projects)*96+8192))
 	err := overviewTemplate.Execute(&buf, map[string]any{
 		"Lang": lang, "Title": tr("Обзор", "Overview"),
 		"Subtitle": tr("Образы и пакеты всех проектов, к которым у вас есть доступ.", "Images and packages of all projects you have access to."),

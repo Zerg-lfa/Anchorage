@@ -158,6 +158,7 @@ robots — `system_robots`; project groups — `groups`; the full audit log — 
 Creating projects — `create_projects` (for `developer` — if `creation_restriction: everyone`).
 
 `GET /api/v1/projects/{name}` returns `allowed_actions` — the caller's actions in the project.
+With `summary=1`, usage and counts may come from an overview snapshot cached for up to 15 seconds. Permissions are checked on each request. By default the server recalculates both metrics. Writes always enforce quotas against live data.
 `GET /api/v1/me` for a user adds `system_role` (own), `system_roles` (own and those of groups), `groups`
 (`[{id, name, system_role}]`), `capabilities`, `global_actions`, `action_ceiling` (only with a ceiling), and
 `session` (the request came with a session token).
@@ -853,6 +854,8 @@ an npm package version.
 ```
 
 ### `GET /api/v1/projects/{name}/artifacts` (`read`)
+
+With `summary=1`, Docker images omit `metadata.layers`. Use `GET /api/v1/artifacts/{id}` for full details.
 Parameters: `format` (`docker|pypi|composer|go|npm`), `category` (`images` = docker, `packages` = pypi|composer|go|npm;
 any other value → `400`; together with `format` both conditions apply, e.g. `category=images&format=go` returns
 an empty list), `q` (name substring; `%`, `_` and `\` are matched literally), `page` (from 1), `page_size` (default 50, maximum 500),

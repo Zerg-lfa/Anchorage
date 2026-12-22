@@ -62,8 +62,13 @@ function plural(n, one, few, many) {
   return many;
 }
 
+let englishDictionary;
 const I18N = {
-  en: {
+  get en() { return englishDictionary ??= makeEnglishDictionary(); },
+};
+
+function makeEnglishDictionary() {
+  return {
     'чтение': 'read',
     'pull / скачивание': 'pull / download',
     'push / загрузка': 'push / upload',
@@ -1699,5 +1704,5 @@ const I18N = {
     'Собственные роли настраиваются в разделе «Доступ → Роли».': 'Custom roles are set up under Access → Roles.',
     'По умолчанию — «{role}» (настройка «Роль новых пользователей по умолчанию» в разделе «Роли»).': 'Default: “{role}” (the “Default role of new users” setting under Roles).',
     'Права не дают — для прав используйте группы пользователей.': 'They grant no rights — use user groups for rights.',
-  },
-};
+  };
+}

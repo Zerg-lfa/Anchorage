@@ -140,3 +140,36 @@ main().then(()=>console.log('done')).catch(e=>{console.error(e);process.exitCode
 		t.Fatal("navigation test did not finish")
 	}
 }
+
+func TestStartupRequests(t *testing.T) {
+	got := runNode(t, jsDecls(t, "request", "const pageTTL")+`
+const assert=require("node:assert/strict");
+let epoch="a",sessionGeneration=0,initialSession,fetches=0;
+const AUTH_EPOCH_KEY="epoch",state={auth:null},lsGet=()=>epoch;
+const clearInitialSession=()=>initialSession=null;
+const fetch=async()=>{fetches++;return "fresh"};
+async function check(change,want){
+ let done;
+ const session=initialSession={requests:new Map([["/stats",new Promise(r=>done=r)]]),epoch,started:performance.now()};
+ const result=request("GET","/stats");
+ assert.equal(session.requests.size,0);
+ session.rendered=true;
+ clearInitialSession();
+ change(session);
+ done("prefetch");
+ assert.equal(await result,want);
+}
+(async()=>{
+ await check(()=>{},"prefetch");
+ await check(()=>epoch="b","fresh");
+ await check(()=>sessionGeneration++,"fresh");
+ await check(s=>s.started-=6000,"fresh");
+ await check(s=>s.rendered=false,"fresh");
+ assert.equal(fetches,4);
+ console.log("ok");
+})().catch(e=>{console.error(e);process.exitCode=1});
+`)
+	if got != "ok\n" {
+		t.Fatal(got)
+	}
+}

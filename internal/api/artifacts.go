@@ -123,6 +123,19 @@ func categoryParam(w http.ResponseWriter, r *http.Request) ([]string, bool) {
 	return fs, true
 }
 
+func imageListMetadata(raw json.RawMessage) json.RawMessage {
+	var meta map[string]json.RawMessage
+	if json.Unmarshal(raw, &meta) != nil || meta["layers"] == nil {
+		return raw
+	}
+	delete(meta, "layers")
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return raw
+	}
+	return data
+}
+
 func (m *Module) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	proj := m.loadProject(w, r, auth.ActionRead)
 	if proj == nil {
@@ -149,25 +162,34 @@ func (m *Module) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	f.Name = strings.TrimSpace(r.URL.Query().Get("repository"))
 	f.Tag = strings.TrimSpace(r.URL.Query().Get("tag"))
 	f.Tagged = boolParam(r, "tagged")
-	total, err := m.d.Store.CountArtifactsFiltered(r.Context(), f)
+	summary := boolParam(r, "summary")
+	key := fmt.Sprintf("artifacts:%#v:%d:%t", f, m.d.Store.PackageRevision(), summary)
+	result, err := sharedRead(r.Context(), &m.projectPages, key, func() (map[string]any, error) {
+		total, err := m.d.Store.CountArtifactsFiltered(r.Context(), f)
+		if err != nil {
+			return nil, err
+		}
+		arts, err := m.d.Store.ListArtifacts(r.Context(), f)
+		if err != nil {
+			return nil, err
+		}
+		items, err := m.artifactViews(r.Context(), arts)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range items {
+			item.Project = proj.Name
+			if summary && item.Format == store.FormatDocker {
+				item.Metadata = imageListMetadata(item.Metadata)
+			}
+		}
+		return map[string]any{"items": items, "total": total, "page": page, "page_size": size}, nil
+	})
 	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
-	arts, err := m.d.Store.ListArtifacts(r.Context(), f)
-	if err != nil {
-		m.internal(w, r, err)
-		return
-	}
-	items, err := m.artifactViews(r.Context(), arts)
-	if err != nil {
-		m.internal(w, r, err)
-		return
-	}
-	for _, item := range items {
-		item.Project = proj.Name
-	}
-	app.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "page_size": size})
+	app.WriteList(w, r, result)
 }
 
 // loadArtifact resolves {id} and checks action on its project.
@@ -297,7 +319,7 @@ func (m *Module) search(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	key := fmt.Sprintf("%#v:%v:%d", filter, ids, m.d.Store.PackageRevision())
 	shared, err := sharedRead(ctx, &m.searches, key, func() ([]*artifactView, error) {
-		return m.searchArtifacts(ctx, ids, filter)
+		return m.searchArtifacts(ctx, ids, filter, p.ReadsAll())
 	})
 	if err != nil {
 		m.internal(w, r, err)
@@ -308,11 +330,11 @@ func (m *Module) search(w http.ResponseWriter, r *http.Request) {
 		items[i] = *item
 		items[i].Project = projects[item.ProjectID].Name
 	}
-	app.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
+	app.WriteList(w, r, map[string]any{"items": items, "total": len(items)})
 }
 
-func (m *Module) searchArtifacts(ctx context.Context, ids []int64, filter store.ArtifactFilter) ([]*artifactView, error) {
-	arts, err := m.d.Store.SearchArtifacts(ctx, ids, filter)
+func (m *Module) searchArtifacts(ctx context.Context, ids []int64, filter store.ArtifactFilter, global bool) ([]*artifactView, error) {
+	arts, err := m.d.Store.SearchVisibleArtifacts(ctx, ids, filter, global)
 	if err != nil {
 		return nil, err
 	}

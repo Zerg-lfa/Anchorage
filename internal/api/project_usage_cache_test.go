@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -181,4 +182,59 @@ func TestOverviewWarmupCancelled(t *testing.T) {
 	if _, err := m.agg.get(t.Context(), st); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestProjectSummaryUsesOnlyFreshOverview(t *testing.T) {
+	st, err := storetest.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id := seedProject(t, st, "snapshot", 500)
+	m := New(&app.Deps{Store: st})
+	ctx := t.Context()
+	p, err := st.GetProject(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(method, path string, want int64) {
+		t.Helper()
+		v, err := m.projectView(httptest.NewRequestWithContext(ctx, method, path, nil), p, "")
+		if err != nil || v.UsageBytes != want {
+			t.Fatalf("%s %s got %+v %v", method, path, v, err)
+		}
+	}
+	check("GET", "/?summary=1", 500)
+	m.agg.store(&projectAggregates{usage: map[int64]int64{id: 100}, counts: map[int64]*store.ArtifactCounts{id: store.ZeroArtifactCounts()}}, false)
+	check("GET", "/?summary=1", 100)
+	check("GET", "/", 500)
+	check("PUT", "/?summary=1", 500)
+	m.agg.expiry = time.Now().Add(-time.Minute)
+	check("GET", "/?summary=1", 500)
+}
+
+func TestProjectAggRefreshAhead(t *testing.T) {
+	st, err := storetest.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id := seedProject(t, st, "soon", 500)
+	c := newProjectAggCache()
+	first := &projectAggregates{}
+	c.store(first, false)
+	c.expiry = time.Now().Add(projectAggTTL / 5)
+	if got, err := c.get(t.Context(), st); err != nil || got != first {
+		t.Fatalf("got %v err %v", got, err)
+	}
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		c.mu.Lock()
+		done := !c.refreshing && c.value.usage[id] == 500
+		c.mu.Unlock()
+		if done {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("missing refreshed summary")
 }

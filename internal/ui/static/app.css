@@ -672,10 +672,18 @@ td.cve-cell { white-space: nowrap; }
 .group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; margin: 0 0 12px; }
 .group-head h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--accent-text); }
 .group-head .muted { font-size: 13px; }
+.grid-stack { container-type: inline-size; }
+.grid-stack > .grid + .grid { margin-top: 16px; }
+@media screen {
+  .grid-stack > .grid:not(:first-child):has(> .card:nth-child(24)) { content-visibility: auto; contain-intrinsic-block-size: auto var(--page-height, 3440px); }
+  @container (min-width: 576px) { .grid-stack > .grid { --page-height: 1712px; } }
+  @container (min-width: 872px) { .grid-stack > .grid { --page-height: 1136px; } }
+  @container (min-width: 1168px) { .grid-stack > .grid { --page-height: 848px; } }
+}
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; }
 .card { display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; color: var(--text); min-height: 128px; transition: background-color .15s ease; }
 @media screen {
-  .grid > .card:nth-child(n+9) { content-visibility: auto; contain-intrinsic-block-size: auto 128px; }
+  .grid:not(.grid-stack > .grid) > .card:nth-child(n+9) { content-visibility: auto; contain-intrinsic-block-size: auto 128px; }
 }
 .card:hover { background: var(--surface-raised); text-decoration: none; }
 .card-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 17px; }
@@ -1340,7 +1348,8 @@ table.images td.meta { white-space: normal; min-width: 96px; }
     table.artifacts.with-project { --project-col: minmax(7rem, 1fr); }
     table.artifacts.with-format { --format-col: 6rem; }
     table.pkg-table { --cols: minmax(12rem, 2fr) 6rem 5rem minmax(8rem, 1fr) 8rem 5.5rem 8rem 13rem; }
-    :is(table.artifacts, table.pkg-table):has(> tbody > tr:nth-child(32)) {
+    table.images { --cols: minmax(10rem, 2fr) 10rem 6rem 7rem 12rem 8rem 15rem; }
+    :is(table.artifacts, table.pkg-table, table.images):has(> tbody > tr:nth-child(32)) {
       display: block;
       min-width: min-content;
       > thead, > tbody { display: block; }

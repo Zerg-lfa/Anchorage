@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -79,22 +80,23 @@ func (m *Module) listRepositories(w http.ResponseWriter, r *http.Request) {
 	}
 	f := store.RepositoryFilter{ProjectID: proj.ID, Query: strings.TrimSpace(r.URL.Query().Get("q")), Sort: sortKey,
 		Limit: size, Offset: (page - 1) * size}
-	total, err := m.d.Store.CountImageRepositories(r.Context(), f)
+	key := fmt.Sprintf("repositories:%#v:%d", f, m.d.Store.PackageRevision())
+	result, err := sharedRead(r.Context(), &m.projectPages, key, func() (map[string]any, error) {
+		repos, total, err := m.d.Store.ImageRepositoryPage(r.Context(), f)
+		if err != nil {
+			return nil, err
+		}
+		items, err := m.repoViews(r, repos)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"items": items, "total": total, "page": page, "per_page": size}, nil
+	})
 	if err != nil {
 		m.internal(w, r, err)
 		return
 	}
-	repos, err := m.d.Store.ListImageRepositories(r.Context(), f)
-	if err != nil {
-		m.internal(w, r, err)
-		return
-	}
-	items, err := m.repoViews(r, repos)
-	if err != nil {
-		m.internal(w, r, err)
-		return
-	}
-	app.WriteJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "page": page, "per_page": size})
+	app.WriteList(w, r, result)
 }
 
 // GET /api/v1/projects/{name}/repositories/{repo...}: one repository.
@@ -104,7 +106,9 @@ func (m *Module) getRepository(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	repo := r.PathValue("repo")
-	repos, err := m.d.Store.ListImageRepositories(r.Context(), store.RepositoryFilter{ProjectID: proj.ID, Name: repo})
+	f := store.RepositoryFilter{ProjectID: proj.ID, Name: repo}
+	key := fmt.Sprintf("repository:%#v:%d", f, m.d.Store.PackageRevision())
+	repos, err := sharedRead(r.Context(), &m.projectPages, key, func() ([]*store.ImageRepository, error) { return m.d.Store.ListImageRepositories(r.Context(), f) })
 	if err != nil {
 		m.internal(w, r, err)
 		return

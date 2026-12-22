@@ -7,6 +7,11 @@
 <meta name="theme-color" content="#ebe2ce" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0e0c0b" media="(prefers-color-scheme: dark)">
 <title>Anchorage — реестр артефактов</title>
+<meta id="upstream" content="/ui/static/upstream.js">
+<meta id="admin-auth" content="/ui/static/admin-auth.js">
+<meta id="admin-access" content="/ui/static/admin-access.js">
+<meta id="admin-storage" content="/ui/static/admin-storage.js">
+<meta id="admin-settings" content="/ui/static/admin-settings.js">
 <script>
 let initialSession = null;
 const personalDocument = document.documentElement.hasAttribute('data-bootstrap');
@@ -18,9 +23,9 @@ try {
   if (!sessionStorage.getItem('anchorage.auth')) {
     const epoch = localStorage.getItem('anchorage.authEpoch');
     const requests = new Map();
-    const get = path => fetch(path, {
+    const get = (path, accept = 'application/json') => fetch(path, {
       credentials: 'same-origin', cache: 'no-store', priority: 'high',
-      headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' }
+      headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: accept }
     }).catch(() => null);
     initialSession = { epoch, requests, started: performance.now() };
     const overview = !location.hash || location.hash === '#/';
@@ -34,7 +39,61 @@ try {
       requests.set(path, get(path));
     };
     if (embedded && catalog) startCatalog();
+    if (embedded && !overview && !catalog && location.hash.length <= 1024) {
+      const hash = location.hash.slice(1).split('#', 1)[0];
+      const pos = hash.indexOf('?');
+      const route = '#' + (pos < 0 ? hash : hash.slice(0, pos));
+      const params = new URLSearchParams(pos < 0 ? '' : hash.slice(pos + 1));
+      const start = path => requests.set(path, get(path));
+      const pkg = /^#\/packages\/(php|go|python|node|terraform)(?:\/(.+))?$/.exec(route);
+      const project = /^#\/projects\/([a-z0-9][a-z0-9_.-]*)(?:\/(images|packages|members|robots|settings|howto)(?:\/(.+))?)?$/.exec(route);
+      const safe = path => path.length <= 255 && path.split('/').every(part => /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(part));
+      const scoped = pkg?.[1] === 'node' && /^(?:@|%40)[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/.test(pkg[2] || '');
+      if (pkg && pkg[2] && (safe(pkg[2]) || (scoped && pkg[2].length <= 255))) {
+        const name = scoped ? pkg[2].replace(/^%40/, '@') : pkg[2];
+        start('/api/v1/ecosystems/' + pkg[1] + '/packages/' + name.replace(/^@/, '%40'));
+        const format = { php: 'composer', node: 'npm', go: 'go', python: 'pypi', terraform: 'terraform' }[pkg[1]];
+        if (pkg[1] !== 'python' || !/[A-Z_.]/.test(name)) start('/api/v1/watches?kind=package&format=' + format + '&name=' + encodeURIComponent(name));
+      } else if (pkg && !pkg[2]) {
+        const sort = params.get('sort') || 'name';
+        const page = params.get('page') || '1';
+        if (['name','updated','usage'].includes(sort) && /^[1-9][0-9]{0,6}$/.test(page)) {
+          const qs = new URLSearchParams({ page, page_size: '48', sort, summary: '1', usage: '0' });
+          if (params.get('q')?.trim()) qs.set('q', params.get('q').trim());
+          if (params.get('vulnerable') === '1') qs.set('vulnerable', '1');
+          if (pkg[1] === 'node' && params.get('framework') === 'vue') qs.set('framework', 'vue');
+          start('/api/v1/ecosystems/' + pkg[1] + '/packages?' + qs);
+        }
+      } else if (project && project[1].length <= 128) {
+        const [, name, tab, repo] = project;
+        const base = '/api/v1/projects/' + name;
+        if (tab || !sessionStorage.getItem('anchorage.tabs')) start(base + (tab === 'settings' ? '' : '?summary=1'));
+        if (tab === 'packages' && !repo) start(base + '/artifacts?category=packages&page=1&page_size=100');
+        if (tab === 'images' && repo && safe(repo)) {
+          const qs = new URLSearchParams({ category: 'images', format: 'docker', repository: repo, summary: '1', page: '1', page_size: '100' });
+          if (params.get('tag')?.trim()) qs.set('tag', params.get('tag').trim());
+          if (params.get('tagged') === '1') qs.set('tagged', '1');
+          start(base + '/artifacts?' + qs);
+          start(base + '/repositories/' + repo);
+          start(base + '/watches?kind=image&name=' + encodeURIComponent(repo));
+        } else if (tab === 'images' && !repo && !params.has('repo')) {
+          const sort = params.get('sort') || 'updated';
+          if (['updated','name','size'].includes(sort)) {
+            const qs = new URLSearchParams({ sort, page: '1', per_page: '50' });
+            if (params.get('q')?.trim()) qs.set('q', params.get('q').trim());
+            start(base + '/repositories?' + qs);
+          }
+        }
+      }
+    }
     if (embedded && overview) {
+      const bodies = initialSession.bodies = new WeakMap();
+      for (const path of ['/api/v1/stats/overview', '/api/v1/stats/integrations', '/api/v1/ecosystems']) {
+        requests.set(path, get(path).then(response => {
+          if (response?.ok) bodies.set(response, response.clone().text().catch(() => null));
+          return response;
+        }));
+      }
       document.documentElement.setAttribute('data-show-overview', '');
       const guard = new AbortController();
       const discard = () => {
@@ -75,6 +134,26 @@ try {
         if (embedded && initialSession?.requests === requests && data.me.session && !data.systeminfo.limited &&
             localStorage.getItem('anchorage.authEpoch') === epoch && performance.now() - initialSession.started <= 5000) {
           initialSession.embedded = true;
+          const doc = /^#\/docs(?:\/([a-z0-9-]+))?(?:#.*)?$/.exec(location.hash);
+          if (doc) {
+            const lang = [data.me.language, data.systeminfo.ui_language].find(v => v === 'en' || v === 'ru') || (/^en\b/i.test(navigator.language) ? 'en' : 'ru');
+            const suffix = lang === 'en' ? '?lang=en' : '';
+            const list = '/ui/docs' + suffix;
+            requests.set(list, get(list));
+            if (doc[1]) {
+              const path = '/ui/docs/' + doc[1] + suffix;
+              requests.set(path, get(path, 'text/markdown, text/plain'));
+            }
+          }
+          const root = /^#\/projects\/([a-z0-9][a-z0-9_.-]*)$/.exec(location.hash);
+          if (root && !sessionStorage.getItem('anchorage.tabs')) {
+            const project = data.projects.find(p => p.name === root[1]);
+            if (project) {
+              const base = '/api/v1/projects/' + root[1];
+              const path = base + (project.kind === 'packages' ? '/artifacts?category=packages&page=1&page_size=100' : '/repositories?sort=updated&page=1&per_page=50');
+              requests.set(path, get(path));
+            }
+          }
         } else if (embedded) discardOverview();
         return new Map(['me', 'systeminfo', 'projects', 'groups'].map(key => ['/api/v1/' + key, data[key]]));
       }).catch(() => {
@@ -102,19 +181,30 @@ if (personalDocument) {
     if (!document.documentElement.hasAttribute('data-show-overview')) discardOverview();
   }, { once: true });
 }
+
+if (initialSession?.readDocument) {
+  const hint = id => {
+    const link = document.createElement('link');
+    link.rel = 'preload';
+    link.as = 'script';
+    link.href = document.getElementById(id).content;
+    document.head.appendChild(link);
+  };
+  const path = location.hash.split('?', 1)[0];
+  if (/^#\/(?:projects\/[^/?#]+(?:\/(?:images|settings)|$)|packages\/(?:php|node|python|go|terraform)\/|admin\/audit$)/.test(path)) hint('upstream');
+  if (/^#\/(?:projects\/[^/]+\/settings|admin\/(?:settings|limits|notifications|audit))$/.test(path)) hint('admin-settings');
+  if (/^#\/admin\/(?:roles|user-groups|(?:users|user-groups)\/\d+)$/.test(path)) hint('admin-access');
+  if (path === '#/admin/storage') hint('admin-storage');
+  if (path === '#/admin/auth') hint('admin-auth');
+}
 </script>
 <style>html:not([data-show-overview]) .early-overview { display:none }</style>
 <noscript><style>html:not([data-show-overview]) .early-overview { display:block }</style></noscript>
 <link rel="icon" href="/ui/static/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/ui/static/favicon-32.png" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/ui/static/apple-touch-icon.png">
-<script src="/ui/static/i18n.js" defer></script>
-<script src="/ui/static/app.js" defer></script>
-<meta id="admin-auth" content="/ui/static/admin-auth.js">
-<meta id="admin-access" content="/ui/static/admin-access.js">
-<meta id="admin-storage" content="/ui/static/admin-storage.js">
-<meta id="admin-settings" content="/ui/static/admin-settings.js">
-<meta id="upstream" content="/ui/static/upstream.js">
+<script src="/ui/static/i18n.js" fetchpriority="high" defer></script>
+<script src="/ui/static/app.js" fetchpriority="high" defer></script>
 <link rel="stylesheet" href="/ui/static/app.css">
 </head>
 <body>

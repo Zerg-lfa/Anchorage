@@ -99,3 +99,94 @@ func TestBatchedAccessParity(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentProjectPagesDuringWrites(t *testing.T) {
+	db, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	mod := New(&app.Deps{Store: db, Auth: auth.New(db), Config: config.Default()})
+	p := &store.Project{Name: "private"}
+	if err := db.CreateProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	write := func(i int) error {
+		digest := fmt.Sprintf("sha256:%064x", i)
+		a := &store.Artifact{Format: store.FormatDocker, ProjectID: p.ID, Name: fmt.Sprintf("repo%d", i%2), Version: digest, Digest: digest}
+		return db.UpsertArtifact(ctx, a)
+	}
+	for i := range 4 {
+		if err := write(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	done := make(chan struct{}, 11)
+	for i := range 10 {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			<-start
+			who := &auth.Principal{Kind: auth.KindUser, IsAdmin: true}
+			if i == 9 {
+				who = &auth.Principal{Kind: auth.KindAnonymous}
+			}
+			for j := range 6 {
+				name := fmt.Sprintf("repo%d", (i+j)%2)
+				for _, h := range []http.HandlerFunc{mod.listArtifacts, mod.listRepositories} {
+					r := httptest.NewRequestWithContext(auth.WithPrincipal(ctx, who), "GET", "/?q="+name, nil)
+					r.SetPathValue("name", p.Name)
+					w := httptest.NewRecorder()
+					h(w, r)
+					if i == 9 {
+						if w.Code != 401 && w.Code != 403 && w.Code != 404 {
+							t.Errorf("anonymous status %d", w.Code)
+						}
+						continue
+					}
+					var page struct{ Items []struct{ Name string } }
+					if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || len(page.Items) == 0 {
+						t.Errorf("response %d for %s", w.Code, name)
+						return
+					}
+					for _, item := range page.Items {
+						if item.Name != name {
+							t.Errorf("crossed filter %s / %s", name, item.Name)
+						}
+					}
+				}
+			}
+		}()
+	}
+	go func() {
+		defer func() { done <- struct{}{} }()
+		<-start
+		for i := 4; i < 32; i++ {
+			if err := write(i); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	close(start)
+	for range 11 {
+		<-done
+	}
+	total, err := db.CountArtifactsFiltered(ctx, store.ArtifactFilter{ProjectID: p.ID})
+	if err != nil || total != 32 {
+		t.Fatalf("artifacts %d: %v", total, err)
+	}
+}
+
+func TestImageListMetadata(t *testing.T) {
+	raw := json.RawMessage(`{"layers":[{"digest":"sha256:1"}],"manifests":[{"digest":"sha256:2"}],"architecture":"arm64","tags":["v1"]}`)
+	if got := string(imageListMetadata(raw)); got != `{"architecture":"arm64","manifests":[{"digest":"sha256:2"}],"tags":["v1"]}` {
+		t.Fatal(got)
+	}
+	for _, value := range []string{"{}", "null", `{"os":"linux"}`} {
+		if got := string(imageListMetadata(json.RawMessage(value))); got != value {
+			t.Fatal(got)
+		}
+	}
+}
